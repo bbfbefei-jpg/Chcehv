@@ -704,4 +704,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: FnMenu
-          path: FnMenu.dylibo
+          path: FnMenu.dylib
