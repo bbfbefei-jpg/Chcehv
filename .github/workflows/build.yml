@@ -1,0 +1,653 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Randomblock1/theos-action@v1
+
+      - name: Generate project
+        run: |
+          printf 'ARCHS = arm64\nTARGET = iphone:clang:latest:15.0\nFnMenu_FILES = Tweak.mm\nFnMenu_CFLAGS = -fobjc-arc -std=c++17 -O2\nFnMenu_FRAMEWORKS = UIKit Foundation QuartzCore CoreGraphics\nFnMenu_LDFLAGS = -install_name @rpath/FnMenu.dylib -undefined dynamic_lookup\nFnMenu_INSTALL_PATH = /usr/lib\ninclude $(THEOS)/makefiles/common.mk\ninclude $(THEOS_MAKE_PATH)/library.mk\n' > Makefile
+          cat > Tweak.mm <<'XXCODE'
+          #import <UIKit/UIKit.h>
+          #import <QuartzCore/QuartzCore.h>
+          #import <mach-o/dyld.h>
+          #import <mach-o/loader.h>
+          #import <mach/mach.h>
+          #import <string.h>
+          #import <stdlib.h>
+          #import <math.h>
+
+          struct Cfg {
+              bool esp = true, box = true, hb = true, dist = true;
+              bool aim = false; int fov = 140; float smooth = 5.f; int bone = 0;
+              bool magic = true; float mspeed = 40000.f;
+          };
+          static Cfg g;
+          static const float D2R = 3.14159265f / 180.f;
+          static const float R2D = 180.f / 3.14159265f;
+
+          struct Vec3 { float x, y, z; };
+          struct Rot  { float p, y, r; };
+          struct POV  { Vec3 loc; Rot rot; float fov; };
+          struct Pl   { Vec3 org, head, feet; float dist; };
+
+          static uintptr_t g_base, g_text, g_textLen, g_data, g_dataLen;
+          static uintptr_t g_names, g_worldPtr;
+          static int g_classOff = 0x10, g_nameOff = 0x18, g_boundsOff = 0, g_povOff = 0, g_crotOff = 0;
+
+          static inline bool Valid(uintptr_t p) { return p > 0x100000000ULL && p < 0x10000000000ULL; }
+          template <class T> static inline T Rd(uintptr_t a) { return Valid(a) ? *(T*)a : T{}; }
+          template <class T> static inline void Wr(uintptr_t a, T v) { if (Valid(a)) *(T*)a = v; }
+
+          static bool SafeRead(uintptr_t a, void* o, size_t n) {
+              vm_size_t got = 0;
+              return vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)n,
+                                       (vm_address_t)o, &got) == KERN_SUCCESS && got == (vm_size_t)n;
+          }
+
+          static void ParseImage() {
+              g_base = (uintptr_t)_dyld_get_image_header(0);
+              if (!g_base) return;
+              auto* h = (mach_header_64*)g_base;
+              auto* c = (uint8_t*)(g_base + sizeof(mach_header_64));
+              for (uint32_t i = 0; i < h->ncmds; i++) {
+                  auto* lc = (load_command*)c;
+                  if (lc->cmd == LC_SEGMENT_64) {
+                      auto* s = (segment_command_64*)lc;
+                      if (!strcmp(s->segname, "__TEXT")) { g_text = g_base; g_textLen = s->vmsize; }
+                      if (!strncmp(s->segname, "__DATA", 6)) { g_data = g_base + s->vmaddr; g_dataLen = s->vmsize; }
+                  }
+                  c += lc->cmdsize;
+              }
+              if (!g_text) { g_text = g_base; g_textLen = 0x4000000; }
+              if (!g_data) { g_data = g_base; g_dataLen = 0x4000000; }
+          }
+
+          static uintptr_t Scan(const char* sig, uintptr_t start, size_t len) {
+              uint8_t b[128]; int8_t m[128]; int n = 0;
+              const char* p = sig;
+              while (*p && n < 128) {
+                  while (*p == ' ') p++;
+                  if (!*p) break;
+                  if (*p == '?') { b[n] = 0; m[n] = -1; n++; while (*p && *p != ' ') p++; continue; }
+                  auto hv = [](char ch)->int { if (ch >= '0' && ch <= '9') return ch - '0';
+                      if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+                      if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10; return -1; };
+                  int hi = hv(p[0]), lo = hv(p[1]);
+                  if (hi < 0 || lo < 0) break;
+                  b[n] = (uint8_t)(hi * 16 + lo); m[n] = 0; n++; p += 2;
+              }
+              if (!n) return 0;
+              for (size_t i = 0; i + n < len; i++) {
+                  bool ok = true;
+                  for (int j = 0; j < n; j++)
+                      if (!m[j] && *(uint8_t*)(start + i + j) != b[j]) { ok = false; break; }
+                  if (ok) return start + i;
+              }
+              return 0;
+          }
+
+          static uintptr_t Rip(uintptr_t at, int d, int l) { return at + l + *(int32_t*)(at + d); }
+
+          static const char* NameIdx(uint32_t i) {
+              static char buf[96];
+              if (!g_names || !i) return nullptr;
+              uintptr_t blk = Rd<uintptr_t>(g_names + 0x10 + (i >> 16) * 8);
+              if (!Valid(blk)) return nullptr;
+              auto* e = (uint16_t*)(blk + (uint64_t)(i & 0xFFFF) * 2);
+              uint16_t h = *e; int len = h >> 6; bool wide = h & 1;
+              if (!len || len > 90) return nullptr;
+              if (!wide) { memcpy(buf, e + 1, len); buf[len] = 0; }
+              else { auto* w = (uint16_t*)(e + 1); for (int k = 0; k < len; k++) buf[k] = (char)w[k]; buf[len] = 0; }
+              for (int k = 0; k < len; k++) if (buf[k] < 32 || buf[k] > 126) buf[k] = '?';
+              return buf;
+          }
+
+          static const char* Cls(uintptr_t o) {
+              if (!Valid(o) || !g_names) return nullptr;
+              uintptr_t c = Rd<uintptr_t>(o + g_classOff);
+              if (!Valid(c)) return nullptr;
+              return NameIdx(Rd<uint32_t>(c + g_nameOff));
+          }
+
+          static bool ClsHas(uintptr_t o, const char* s) { const char* c = Cls(o); return c && strstr(c, s); }
+
+          struct R { uintptr_t level, actorsData; int actorsCntOff; };
+          static R r;
+
+          static bool PoolOk(uintptr_t pool) {
+              uintptr_t b0 = 0;
+              if (!SafeRead(pool + 0x10, &b0, 8) || !Valid(b0)) return false;
+              char t[0x70];
+              if (!SafeRead(b0 + 0x10, t, sizeof t)) return false;
+              int pr = 0;
+              for (char ch : t) if (ch >= 32 && ch < 127) pr++;
+              return pr > 40;
+          }
+
+          static bool FindNames() {
+              static const char* sigs[] = {
+                  "48 8D 0D ? ? ? ? E8 ? ? ? ? 48 8B 0D",
+                  "48 8D 35 ? ? ? ? 48 8B 05",
+                  "48 8B 0D ? ? ? ? E8 ? ? ? ? 48 8B 5D",
+                  "48 8D 0D ? ? ? ? 48 89 4D",
+              };
+              for (auto s : sigs) {
+                  uintptr_t a = Scan(s, g_text, g_textLen);
+                  while (a) {
+                      uintptr_t p = Rip(a, 3, 7);
+                      if (Valid(p) && PoolOk(p)) { g_names = p; return true; }
+                      size_t off = a + 4 - g_text;
+                      a = Scan(s, a + 4, g_textLen > off ? g_textLen - off : 0);
+                  }
+              }
+              for (uintptr_t q = g_data; q + 8 < g_data + g_dataLen; q += 8) {
+                  uintptr_t v = 0;
+                  if (!SafeRead(q, &v, 8) || !Valid(v)) continue;
+                  if (PoolOk(v)) { g_names = v; return true; }
+              }
+              return false;
+          }
+
+          static bool FindClassOffs(uintptr_t obj) {
+              static const int co[] = { 0x10, 0x08, 0x18, 0x20 };
+              static const int no[] = { 0x18, 0x10, 0x20, 0x28 };
+              for (int a : co) for (int b : no) {
+                  g_classOff = a; g_nameOff = b;
+                  if (ClsHas(obj, "World")) return true;
+              }
+              return false;
+          }
+
+          static bool FindWorld() {
+              static const char* sigs[] = {
+                  "48 8B 05 ? ? ? ? 48 8B 88 ? ? ? ? 48 85 C9 74",
+                  "48 8B 05 ? ? ? ? 48 8B 8B ? ? ? ? 48 85 C9",
+                  "48 8B 1D ? ? ? ? 48 85 DB 74",
+                  "48 8B 05 ? ? ? ? 48 85 C0 74 ? 48 8B 40",
+              };
+              for (auto s : sigs) {
+                  uintptr_t a = Scan(s, g_text, g_textLen);
+                  while (a) {
+                      uintptr_t p = Rip(a, 3, 7);
+                      if (Valid(p) && Valid(Rd<uintptr_t>(p)) && FindClassOffs(Rd<uintptr_t>(p))) { g_worldPtr = p; return true; }
+                      size_t off = a + 4 - g_text;
+                      a = Scan(s, a + 4, g_textLen > off ? g_textLen - off : 0);
+                  }
+              }
+              for (uintptr_t q = g_data; q + 8 < g_data + g_dataLen; q += 8) {
+                  uintptr_t v = 0;
+                  if (!SafeRead(q, &v, 8) || !Valid(v)) continue;
+                  if (FindClassOffs(v)) { g_worldPtr = q; return true; }
+              }
+              return false;
+          }
+
+          static uintptr_t FindPtrCls(uintptr_t obj, int from, int to, const char* s) {
+              for (int o = from; o < to; o += 8) {
+                  uintptr_t p = Rd<uintptr_t>(obj + o);
+                  if (!Valid(p)) continue;
+                  if (ClsHas(p, s)) return p;
+              }
+              return 0;
+          }
+
+          static uintptr_t FindArray(uintptr_t obj, int from, int to, const char* elemCls, int* cntOff) {
+              for (int o = from; o < to; o += 8) {
+                  uintptr_t d = Rd<uintptr_t>(obj + o);
+                  int n = Rd<int>(obj + o + 8);
+                  if (!Valid(d) || n < 1 || n > 8000) continue;
+                  int lim = n < 3 ? n : 3, hits = 0;
+                  for (int i = 0; i < lim; i++) if (ClsHas(Rd<uintptr_t>(d + i * 8), elemCls)) hits++;
+                  if (hits == lim) { if (cntOff) *cntOff = o; return d; }
+              }
+              return 0;
+          }
+
+          static uintptr_t World() { return g_worldPtr ? Rd<uintptr_t>(g_worldPtr) : 0; }
+
+          static bool ResolveGraph() {
+              uintptr_t w = World();
+              if (!Valid(w)) return false;
+              if (r.level && !ClsHas(r.level, "Level")) { r = R{}; }
+              if (!r.level) {
+                  uintptr_t lv = FindPtrCls(w, 0x30, 0x300, "Level");
+                  if (!Valid(lv)) return false;
+                  r.level = lv;
+              }
+              if (!r.actorsData) {
+                  int co = 0;
+                  uintptr_t d = FindArray(r.level, 0x60, 0x300, "Actor", &co);
+                  if (!Valid(d)) return false;
+                  r.actorsData = d; r.actorsCntOff = co;
+              }
+              return true;
+          }
+
+          static int ActorCount() { return r.actorsData ? Rd<int>(r.level + r.actorsCntOff + 8) : 0; }
+
+          static uintptr_t ActorAt(int i) {
+              if (i >= ActorCount()) return 0;
+              return Rd<uintptr_t>(r.actorsData + i * 8);
+          }
+
+          static uintptr_t LocalPC() {
+              uintptr_t w = World();
+              if (!Valid(w)) return 0;
+              uintptr_t gi = FindPtrCls(w, 0x80, 0x400, "GameInstance");
+              if (!Valid(gi)) return 0;
+              uintptr_t lp = FindArray(gi, 0x20, 0x80, "LocalPlayer", nullptr);
+              if (!Valid(lp)) return 0;
+              return FindPtrCls(Rd<uintptr_t>(lp), 0x20, 0x80, "PlayerController");
+          }
+
+          static bool BoundsOff(uintptr_t root) {
+              if (g_boundsOff) return true;
+              for (int o = 0x80; o < 0x400; o += 4) {
+                  Vec3 e = Rd<Vec3>(root + o + 0x0C);
+                  if (e.z > 40.f && e.z < 400.f && fabsf(e.x) < e.z * 2 && fabsf(e.y) < e.z * 2) { g_boundsOff = o; return true; }
+              }
+              return false;
+          }
+
+          static Vec3 ActorOrg(uintptr_t a, Vec3* ext) {
+              uintptr_t root = Rd<uintptr_t>(a + 0x130);
+              if (!Valid(root)) root = FindPtrCls(a, 0x80, 0x200, "SceneComponent");
+              if (!Valid(root) || !BoundsOff(root)) return {};
+              Vec3 o = Rd<Vec3>(root + g_boundsOff);
+              if (ext) *ext = Rd<Vec3>(root + g_boundsOff + 0x0C);
+              return o;
+          }
+
+          static POV Cam() {
+              POV p{}; p.fov = 90.f;
+              uintptr_t pc = LocalPC();
+              if (!Valid(pc)) return p;
+              uintptr_t pcm = FindPtrCls(pc, 0x200, 0x500, "CameraManager");
+              if (!Valid(pcm)) return p;
+              if (!g_povOff) {
+                  for (int o = 0x1000; o < 0x1600; o += 4) {
+                      float f = Rd<float>(pcm + o);
+                      if (f < 60.f || f > 125.f) continue;
+                      Vec3 l = Rd<Vec3>(pcm + o - 0x28);
+                      Rot rr = Rd<Rot>(pcm + o - 0x1C);
+                      if (fabsf(l.x) < 300000.f && fabsf(rr.p) <= 90.f && fabsf(rr.y) <= 180.f) { g_povOff = o; break; }
+                  }
+              }
+              if (g_povOff) {
+                  p.fov = Rd<float>(pcm + g_povOff);
+                  p.loc = Rd<Vec3>(pcm + g_povOff - 0x28);
+                  p.rot = Rd<Rot>(pcm + g_povOff - 0x1C);
+              }
+              return p;
+          }
+
+          static bool W2S(const Vec3& w, const POV& p, int sw, int sh, Vec3& o) {
+              Vec3 d{ w.x - p.loc.x, w.y - p.loc.y, w.z - p.loc.z };
+              float cy = cosf(-p.rot.y * D2R), sy = sinf(-p.rot.y * D2R);
+              Vec3 a{ d.x * cy - d.y * sy, d.x * sy + d.y * cy, d.z };
+              float cp = cosf(-p.rot.p * D2R), sp = sinf(-p.rot.p * D2R);
+              Vec3 b{ a.x * cp - a.z * sp, a.y, a.x * sp + a.z * cp };
+              if (b.x < 1.f) return false;
+              float ty = tanf(p.fov * D2R * 0.5f), tx = ty * ((float)sw / (float)sh);
+              o.x = sw * 0.5f + (b.y / (b.x * tx)) * sw * 0.5f;
+              o.y = sh * 0.5f - (b.z / (b.x * ty)) * sh * 0.5f;
+              o.z = b.x;
+              return true;
+          }
+
+          static Pl g_pl[80];
+          static int g_plN;
+          static POV g_cam;
+          static uintptr_t g_seen[512];
+          static int g_seenN;
+          static uintptr_t g_pawn;
+
+          static bool Seen(uintptr_t p) { for (int i = 0; i < g_seenN; i++) if (g_seen[i] == p) return true; return false; }
+          static void MarkSeen(uintptr_t p) {
+              if (g_seenN < 512) g_seen[g_seenN++] = p;
+              else { memmove(g_seen, g_seen + 1, 8 * 511); g_seen[511] = p; }
+          }
+
+          static void Collect() {
+              g_plN = 0;
+              int n = ActorCount();
+              if (n < 0 || n > 8000) n = 0;
+              uintptr_t pc = LocalPC();
+              g_pawn = Valid(pc) ? FindPtrCls(pc, 0x200, 0x400, "Pawn") : 0;
+
+              for (int i = 0; i < n; i++) {
+                  uintptr_t a = ActorAt(i);
+                  if (!Valid(a) || a == g_pawn) continue;
+                  const char* c = Cls(a);
+                  if (!c || !strstr(c, "PlayerPawn")) continue;
+                  Vec3 ext; Vec3 org = ActorOrg(a, &ext);
+                  if (ext.z < 40.f) continue;
+                  if (g_plN >= 80) break;
+                  Pl& p = g_pl[g_plN++];
+                  p.org = org;
+                  p.feet = { org.x, org.y, org.z - ext.z };
+                  p.head = { org.x, org.y, org.z + ext.z * 0.92f };
+                  float dx = org.x - g_cam.loc.x, dy = org.y - g_cam.loc.y, dz = org.z - g_cam.loc.z;
+                  p.dist = sqrtf(dx * dx + dy * dy + dz * dz) / 100.f;
+              }
+          }
+
+          static bool DirToBest(const Vec3& from, Vec3& dir) {
+              float best = 1e9f; int bi = -1;
+              for (int i = 0; i < g_plN; i++) {
+                  float dx = g_pl[i].head.x - from.x, dy = g_pl[i].head.y - from.y, dz = g_pl[i].head.z - from.z;
+                  float d = sqrtf(dx * dx + dy * dy + dz * dz);
+                  if (d < best) { best = d; bi = i; }
+              }
+              if (bi < 0 || best < 1.f) return false;
+              dir = { g_pl[bi].head.x - from.x, g_pl[bi].head.y - from.y, g_pl[bi].head.z - from.z };
+              float l = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+              if (l < 1.f) return false;
+              dir = { dir.x / l, dir.y / l, dir.z / l };
+              return true;
+          }
+
+          static void Retarget(uintptr_t proj) {
+              Vec3 org = ActorOrg(proj, nullptr);
+              Vec3 dir;
+              if (!DirToBest(org, dir)) return;
+              uintptr_t comp = FindPtrCls(proj, 0x200, 0x800, "ProjectileMovement");
+              if (!Valid(comp)) comp = FindPtrCls(proj, 0x200, 0x800, "MovementComponent");
+              if (!Valid(comp)) return;
+              int bestOff = 0; float bestMag = 0;
+              for (int o = 0x80; o < 0x220; o += 4) {
+                  Vec3 v = Rd<Vec3>(comp + o);
+                  float m = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+                  if (m > 200.f && m < 300000.f && m > bestMag) { bestMag = m; bestOff = o; }
+              }
+              if (!bestOff) return;
+              float sp = bestMag > 8000.f ? bestMag : g.mspeed;
+              if (sp < g.mspeed) sp = g.mspeed;
+              Wr<Vec3>(comp + bestOff, Vec3{ dir.x * sp, dir.y * sp, dir.z * sp });
+          }
+
+          static void MagicPass() {
+              if (!g.magic) return;
+              int n = ActorCount();
+              if (n < 0 || n > 8000) return;
+              for (int i = 0; i < n; i++) {
+                  uintptr_t a = ActorAt(i);
+                  if (!Valid(a) || Seen(a)) continue;
+                  const char* c = Cls(a);
+                  if (!c || !strstr(c, "Projectile")) continue;
+                  MarkSeen(a);
+                  Retarget(a);
+              }
+          }
+
+          static uintptr_t ControlRot(uintptr_t pc) {
+              if (g_crotOff) return pc + g_crotOff;
+              for (int o = 0x200; o < 0x380; o += 4) {
+                  Rot t = Rd<Rot>(pc + o);
+                  if (fabsf(t.p) > 90.f || fabsf(t.y) > 360.f || fabsf(t.r) > 1.f) continue;
+                  float dy = fabsf(t.y - g_cam.rot.y);
+                  if (dy > 180.f) dy = 360.f - dy;
+                  if (dy < 12.f && fabsf(t.p - g_cam.rot.p) < 15.f) { g_crotOff = o; return pc + o; }
+              }
+              return 0;
+          }
+
+          static void Aim(int sw, int sh) {
+              if (!g.aim || !g_plN) return;
+              uintptr_t pc = LocalPC();
+              if (!Valid(pc)) return;
+              float best = 1e9f; int bi = -1;
+              for (int i = 0; i < g_plN; i++) {
+                  Vec3 t = g_pl[i].feet;
+                  float h = g_pl[i].head.z - g_pl[i].feet.z;
+                  t.z += h * (g.bone == 0 ? 0.92f : g.bone == 1 ? 0.78f : 0.55f);
+                  Vec3 s;
+                  if (!W2S(t, g_cam, sw, sh, s)) continue;
+                  float dx = s.x - sw * 0.5f, dy = s.y - sh * 0.5f, d = sqrtf(dx * dx + dy * dy);
+                  if (d > g.fov || d >= best) continue;
+                  best = d; bi = i;
+              }
+              if (bi < 0) return;
+              uintptr_t crot = ControlRot(pc);
+              if (!crot) return;
+              Vec3 t = g_pl[bi].feet;
+              float h = g_pl[bi].head.z - g_pl[bi].feet.z;
+              t.z += h * (g.bone == 0 ? 0.92f : g.bone == 1 ? 0.78f : 0.55f);
+              Vec3 d{ t.x - g_cam.loc.x, t.y - g_cam.loc.y, t.z - g_cam.loc.z };
+              Rot want;
+              want.p = -atan2f(d.z, sqrtf(d.x * d.x + d.y * d.y)) * R2D;
+              want.y = atan2f(d.y, d.x) * R2D;
+              want.r = 0;
+              Rot cur = Rd<Rot>(crot);
+              float k = 1.f / (g.smooth < 1.f ? 1.f : g.smooth);
+              Wr<Rot>(crot, Rot{ cur.p + (want.p - cur.p) * k, cur.y + (want.y - cur.y) * k, 0.f });
+          }
+
+          static int g_sw = 400, g_sh = 800;
+          static CFAbsoluteTime g_lastTry;
+
+          static void Tick() {
+              if (!g_worldPtr) {
+                  CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+                  if (now - g_lastTry < 1.5) return;
+                  g_lastTry = now;
+                  if (!g_names) FindNames();
+                  if (g_names && !g_worldPtr) FindWorld();
+                  if (!g_worldPtr) return;
+              }
+              if (!ResolveGraph()) return;
+              g_cam = Cam();
+              Collect();
+              MagicPass();
+              Aim(g_sw, g_sh);
+          }
+
+          @interface EspView : UIView @end
+          @interface MenuWin : UIWindow
+          @property (nonatomic) BOOL open;
+          @property (nonatomic, weak) UIView* tog;
+          @property (nonatomic, weak) UIView* panel;
+          + (void)start;
+          @end
+
+          static MenuWin* g_win;
+          static EspView* g_esp;
+          static UILabel* g_dbg;
+
+          @implementation EspView
+          - (instancetype)initWithFrame:(CGRect)f {
+              if ((self = [super initWithFrame:f])) {
+                  self.backgroundColor = UIColor.clearColor;
+                  self.userInteractionEnabled = NO;
+                  self.opaque = NO;
+              }
+              return self;
+          }
+          - (void)drawRect:(CGRect)rc {
+              CGContextRef c = UIGraphicsGetCurrentContext();
+              float w = self.bounds.size.width, h = self.bounds.size.height;
+              if (g.esp) {
+                  for (int i = 0; i < g_plN; i++) {
+                      Vec3 a, b;
+                      if (!W2S(g_pl[i].feet, g_cam, w, h, a)) continue;
+                      if (!W2S(g_pl[i].head, g_cam, w, h, b)) continue;
+                      float bh = a.y - b.y;
+                      if (bh < 4) continue;
+                      float bw = bh * 0.45f, x = b.x - bw * 0.5f, y = b.y;
+                      CGContextSetStrokeColorWithColor(c, UIColor.greenColor.CGColor);
+                      CGContextSetLineWidth(c, 1.3f);
+                      CGContextStrokeRect(c, CGRectMake(x, y, bw, bh));
+                      if (g.hb) {
+                          CGContextSetStrokeColorWithColor(c, UIColor.redColor.CGColor);
+                          CGContextStrokeEllipseInRect(c, CGRectMake(b.x - bw * 0.17f, y - bw * 0.34f, bw * 0.34f, bw * 0.34f));
+                          CGContextStrokeRect(c, CGRectMake(x + bw * 0.15f, y + bh * 0.28f, bw * 0.7f, bh * 0.36f));
+                      }
+                      if (g.dist) {
+                          [[NSString stringWithFormat:@"%.0fm", g_pl[i].dist] drawAtPoint:CGPointMake(x, y + bh + 1)
+                              withAttributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:9],
+                                                NSForegroundColorAttributeName: UIColor.yellowColor }];
+                      }
+                  }
+              }
+              CGContextSetStrokeColorWithColor(c, [UIColor colorWithWhite:1 alpha:0.22].CGColor);
+              CGContextStrokeEllipseInRect(c, CGRectMake(w / 2 - g.fov / 2, h / 2 - g.fov / 2, g.fov, g.fov));
+          }
+          @end
+
+          @implementation MenuWin
+          - (UIView*)hitTest:(CGPoint)p withEvent:(UIEvent*)e {
+              if (self.hidden) return nil;
+              if (self.tog && CGRectContainsPoint(self.tog.frame, p)) return self.tog;
+              if (!self.open) return nil;
+              if (self.panel && CGRectContainsPoint(self.panel.frame, p)) return [super hitTest:p withEvent:e];
+              return nil;
+          }
+
+          static UIButton* Row(NSString* t, bool* v) {
+              UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
+              b.frame = CGRectMake(12, 0, 250, 32);
+              b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+              __weak UIButton* wb = b;
+              void (^up)(void) = ^{
+                  [wb setTitle:[NSString stringWithFormat:@"%@  %@", t, *v ? @"ON" : @"OFF"] forState:UIControlStateNormal];
+                  [wb setTitleColor:*v ? UIColor.systemGreenColor : UIColor.systemGrayColor forState:UIControlStateNormal];
+              };
+              [b addAction:[UIAction actionWithHandler:^(UIAction* a) { *v = !*v; up(); }] forControlEvents:UIControlEventTouchUpInside];
+              up();
+              return b;
+          }
+
+          static UISlider* Slider(NSString* t, float lo, float hi, float* val, float* y, UIView* p) {
+              UILabel* l = [[UILabel alloc] initWithFrame:CGRectMake(12, *y, 250, 14)];
+              l.text = t; l.font = [UIFont systemFontOfSize:10]; l.textColor = UIColor.lightGrayColor;
+              [p addSubview:l];
+              *y += 15;
+              UISlider* s = [[UISlider alloc] initWithFrame:CGRectMake(12, *y, 250, 26)];
+              s.minimumValue = lo; s.maximumValue = hi; s.value = *val;
+              [s addAction:[UIAction actionWithHandler:^(UIAction* a) { *val = ((UISlider*)a.sender).value; }] forControlEvents:UIControlEventValueChanged];
+              [p addSubview:s];
+              *y += 28;
+              return s;
+          }
+
+          + (void)start {
+              UIWindowScene* sc = nil;
+              for (UIScene* s in UIApplication.sharedApplication.connectedScenes)
+                  if ([s isKindOfClass:UIWindowScene.class]) { sc = (UIWindowScene*)s; break; }
+              if (!sc) {
+                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [MenuWin start]; });
+                  return;
+              }
+
+              g_win = [[MenuWin alloc] initWithWindowScene:sc];
+              g_win.windowLevel = UIWindowLevelAlert + 100;
+              g_win.backgroundColor = UIColor.clearColor;
+              UIViewController* vc = [UIViewController new];
+              vc.view.backgroundColor = UIColor.clearColor;
+              g_win.rootViewController = vc;
+              [g_win makeKeyAndVisible];
+              g_win.hidden = NO;
+
+              g_esp = [[EspView alloc] initWithFrame:g_win.bounds];
+              g_esp.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+              [vc.view addSubview:g_esp];
+
+              UIButton* t = [UIButton buttonWithType:UIButtonTypeSystem];
+              t.frame = CGRectMake(8, 130, 44, 44);
+              t.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
+              t.layer.cornerRadius = 22;
+              [t setTitle:@"FN" forState:UIControlStateNormal];
+              [t setTitleColor:UIColor.systemGreenColor forState:UIControlStateNormal];
+              [t addAction:[UIAction actionWithHandler:^(UIAction* a) {
+                  g_win.open = !g_win.open;
+                  g_win.panel.hidden = !g_win.open;
+              }] forControlEvents:UIControlEventTouchUpInside];
+              [vc.view addSubview:t];
+              g_win.tog = t;
+
+              UIView* p = [[UIView alloc] initWithFrame:CGRectMake(g_win.bounds.size.width - 280, 80, 274, 480)];
+              p.backgroundColor = [UIColor colorWithWhite:0 alpha:0.75];
+              p.layer.cornerRadius = 14;
+              p.hidden = YES;
+              [vc.view addSubview:p];
+              g_win.panel = p;
+
+              UILabel* hd = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, 250, 20)];
+              hd.text = @"FnMenu 12.61";
+              hd.textColor = UIColor.whiteColor;
+              hd.font = [UIFont boldSystemFontOfSize:14];
+              hd.userInteractionEnabled = YES;
+              [p addSubview:hd];
+              [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+
+              float y = 32;
+              const char* titles[] = { "ESP", "Hitbox", "Dystans", "Aimbot", "Magic bullet" };
+              bool* vals[] = { &g.esp, &g.hb, &g.dist, &g.aim, &g.magic };
+              for (int i = 0; i < 5; i++) {
+                  UIButton* b = Row([NSString stringWithUTF8String:titles[i]], vals[i]);
+                  b.frame = CGRectMake(12, y, 250, 32);
+                  [p addSubview:b];
+                  y += 34;
+              }
+              float fv = (float)g.fov;
+              UISlider* fs = Slider(@"FOV", 30, 420, &fv, &y, p);
+              [fs addAction:[UIAction actionWithHandler:^(UIAction* a) { g.fov = (int)((UISlider*)a.sender).value; }] forControlEvents:UIControlEventValueChanged];
+              Slider(@"Smoothing", 1, 15, &g.smooth, &y, p);
+
+              g_dbg = [[UILabel alloc] initWithFrame:CGRectMake(12, y + 4, 250, 52)];
+              g_dbg.numberOfLines = 4;
+              g_dbg.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
+              g_dbg.textColor = UIColor.systemTealColor;
+              [p addSubview:g_dbg];
+
+              CADisplayLink* dl = [CADisplayLink displayLinkWithTarget:self selector:@selector(loop:)];
+              [dl addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+          }
+
+          - (void)drag:(UIPanGestureRecognizer*)gp {
+              CGPoint d = [gp translationInView:g_win];
+              CGRect f = g_win.panel.frame;
+              f.origin.x += d.x;
+              f.origin.y += d.y;
+              g_win.panel.frame = f;
+              [gp setTranslation:CGPointZero inView:g_win];
+          }
+
+          - (void)loop:(CADisplayLink*)l {
+              g_sw = (int)g_win.bounds.size.width;
+              g_sh = (int)g_win.bounds.size.height;
+              Tick();
+              [g_esp setNeedsDisplay];
+              g_dbg.text = [NSString stringWithFormat:@"names %p world %p\nlvl %p pc %p\nactors %d gracze %d",
+                            (void*)g_names, (void*)World(), (void*)r.level, (void*)LocalPC(), ActorCount(), g_plN];
+          }
+          @end
+
+          __attribute__((constructor))
+          static void fn_init() {
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                  ParseImage();
+                  [MenuWin start];
+              });
+          }
+          XXCODE
+          perl -pi -e 's/^ {10}//' Tweak.mm
+
+      - name: Build
+        run: |
+          make
+          find .theos -name 'FnMenu.dylib' -type f -exec cp {} ./FnMenu.dylib \;
+          file FnMenu.dylib
+          lipo -info FnMenu.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FnMenu
+          path: FnMenu.dylib
