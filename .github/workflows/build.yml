@@ -19,6 +19,12 @@ jobs:
           TWEAK_NAME = FnMenu
           FnMenu_FILES = Tweak.mm
           FnMenu_FRAMEWORKS = UIKit QuartzCore CoreGraphics
+          TWEAK_NAME = FnMenu
+          FnMenu_FILES = Tweak.mm
+          FnMenu_FRAMEWORKS = UIKit QuartzCore CoreGraphics
+          FnMenu_CFLAGS = -fobjc-arc
+          include $(THEOS_MAKE_PATH)/tweak.mk
+
           include $(THEOS_MAKE_PATH)/tweak.mk
           EOF
           cat > FnMenu.plist <<'EOF'
