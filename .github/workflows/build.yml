@@ -12,7 +12,17 @@ jobs:
 
       - name: Generate project
         run: |
-          printf 'ARCHS = arm64\nTARGET = iphone:clang:latest:15.0\nFnMenu_FILES = Tweak.mm\nFnMenu_CFLAGS = -fobjc-arc -std=c++17 -O2\nFnMenu_FRAMEWORKS = UIKit Foundation QuartzCore CoreGraphics\nFnMenu_LDFLAGS = -install_name @executable_path/Frameworks/FnMenu.dylib -undefined dynamic_lookup\nFnMenu_INSTALL_PATH = /usr/lib\ninclude $(THEOS)/makefiles/common.mk\ninclude $(THEOS_MAKE_PATH)/library.mk\n' > Makefile
+          cat > Makefile <<'EOF'
+          ARCHS = arm64
+          TARGET = iphone:clang:latest:15.0
+          include $(THEOS)/makefiles/common.mk
+          TWEAK_NAME = FnMenu
+          FnMenu_FILES = Tweak.mm
+          FnMenu_FRAMEWORKS = UIKit QuartzCore CoreGraphics
+          FnMenu_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
+          include $(THEOS_MAKE_PATH)/tweak.mk
+          EOF
+
           cat > Tweak.mm <<'XXCODE'
           #import <UIKit/UIKit.h>
           #import <QuartzCore/QuartzCore.h>
