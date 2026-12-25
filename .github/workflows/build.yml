@@ -12,20 +12,7 @@ jobs:
 
       - name: Generate project
         run: |
-          cat > Makefile <<'EOF'
-          ARCHS = arm64
-          TARGET = iphone:clang:latest:15.0
-          include $(THEOS)/makefiles/common.mk
-          TWEAK_NAME = FnMenu
-          FnMenu_FILES = Tweak.mm
-          FnMenu_FRAMEWORKS = UIKit QuartzCore CoreGraphics
-          FnMenu_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
-          include $(THEOS_MAKE_PATH)/tweak.mk
-          EOF
-          cat > FnMenu.plist <<'EOF'
-          { Filter = { Bundles = ( "com.epicgames.FortniteGame" ); }; }
-          EOF
-
+          printf 'ARCHS = arm64\nTARGET = iphone:clang:latest:15.0\nFnMenu_FILES = Tweak.mm\nFnMenu_CFLAGS = -fobjc-arc -std=c++17 -O2\nFnMenu_FRAMEWORKS = UIKit Foundation QuartzCore CoreGraphics\nFnMenu_LDFLAGS = -install_name @executable_path/Frameworks/FnMenu.dylib -undefined dynamic_lookup\nFnMenu_INSTALL_PATH = /usr/lib\ninclude $(THEOS)/makefiles/common.mk\ninclude $(THEOS_MAKE_PATH)/library.mk\n' > Makefile
           cat > Tweak.mm <<'XXCODE'
           #import <UIKit/UIKit.h>
           #import <QuartzCore/QuartzCore.h>
@@ -463,18 +450,16 @@ jobs:
           }
 
           @interface EspView : UIView @end
-
-          @interface MenuWin : UIWindow
+          @interface Overlay : UIView
           @property (nonatomic) BOOL open;
           @property (nonatomic, strong) UIButton* tog;
           @property (nonatomic, strong) UIView* panel;
           @property (nonatomic, strong) UILabel* dbg;
+          @property (nonatomic, strong) EspView* esp;
           + (void)boot;
-          - (void)start;
           @end
 
-          static MenuWin* g_win;
-          static EspView* g_esp;
+          static Overlay* g_ov;
 
           @implementation EspView
           - (instancetype)initWithFrame:(CGRect)f {
@@ -543,110 +528,84 @@ jobs:
               return s;
           }
 
-          @implementation MenuWin
-          - (UIView*)hitTest:(CGPoint)p withEvent:(UIEvent*)e {
-              if (self.hidden) return nil;
-              if (self.tog && self.tog.window == self && CGRectContainsPoint(self.tog.frame, p)) return self.tog;
-              if (!self.open) return nil;
-              if (self.panel && self.panel.window == self && CGRectContainsPoint(self.panel.frame, p))
-                  return [super hitTest:p withEvent:e];
-              return nil;
-          }
+          @implementation Overlay
+          - (instancetype)initWithFrame:(CGRect)f {
+              if ((self = [super initWithFrame:f])) {
+                  self.backgroundColor = UIColor.clearColor;
+                  self.opaque = NO;
+                  self.userInteractionEnabled = YES;
+                  self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
-          + (void)boot {
-              if (g_win) return;
-              g_win = [MenuWin new];
-              [g_win start];
-          }
+                  self.esp = [[EspView alloc] initWithFrame:self.bounds];
+                  self.esp.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                  [self addSubview:self.esp];
 
-          - (void)start {
-              UIWindowScene* sc = nil;
-              for (UIScene* s in UIApplication.sharedApplication.connectedScenes) {
-                  if (![s isKindOfClass:UIWindowScene.class]) continue;
-                  if (s.activationState == UISceneActivationStateUnattached) continue;
-                  sc = (UIWindowScene*)s;
-                  break;
-              }
-              if (!sc) {
-                  for (UIWindow* w in UIApplication.sharedApplication.windows) {
-                      if (w.windowScene) { sc = w.windowScene; break; }
+                  UIButton* t = [UIButton buttonWithType:UIButtonTypeCustom];
+                  t.frame = CGRectMake(10, 140, 58, 58);
+                  t.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
+                  t.layer.cornerRadius = 29;
+                  t.layer.borderWidth = 2;
+                  t.layer.borderColor = UIColor.systemGreenColor.CGColor;
+                  t.titleLabel.font = [UIFont boldSystemFontOfSize:17];
+                  [t setTitle:@"FN" forState:UIControlStateNormal];
+                  [t setTitleColor:UIColor.systemGreenColor forState:UIControlStateNormal];
+                  [t addAction:[UIAction actionWithHandler:^(UIAction* a) {
+                      g_ov.open = !g_ov.open;
+                      g_ov.panel.hidden = !g_ov.open;
+                      t.backgroundColor = g_ov.open ? UIColor.systemGreenColor : [UIColor colorWithWhite:0 alpha:0.65];
+                      [t setTitleColor:g_ov.open ? UIColor.blackColor : UIColor.systemGreenColor forState:UIControlStateNormal];
+                  }] forControlEvents:UIControlEventTouchUpInside];
+                  [self addSubview:t];
+                  self.tog = t;
+
+                  UIView* p = [[UIView alloc] initWithFrame:CGRectMake(f.size.width - 284, 70, 274, 480)];
+                  p.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8];
+                  p.layer.cornerRadius = 14;
+                  p.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+                  p.hidden = YES;
+                  [self addSubview:p];
+                  self.panel = p;
+
+                  UILabel* hd = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, 250, 20)];
+                  hd.text = @"FnMenu 12.61";
+                  hd.textColor = UIColor.whiteColor;
+                  hd.font = [UIFont boldSystemFontOfSize:14];
+                  hd.userInteractionEnabled = YES;
+                  [p addSubview:hd];
+                  [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+
+                  float y = 32;
+                  const char* titles[] = { "ESP", "Hitbox", "Dystans", "Aimbot", "Magic bullet" };
+                  bool* vals[] = { &g.esp, &g.hb, &g.dist, &g.aim, &g.magic };
+                  for (int i = 0; i < 5; i++) {
+                      UIButton* rb = Row([NSString stringWithUTF8String:titles[i]], vals[i]);
+                      rb.frame = CGRectMake(12, y, 250, 32);
+                      [p addSubview:rb];
+                      y += 34;
                   }
+                  float fv = (float)g.fov;
+                  UISlider* fs = Slider(@"FOV", 30, 420, &fv, &y, p);
+                  [fs addAction:[UIAction actionWithHandler:^(UIAction* a) { g.fov = (int)((UISlider*)a.sender).value; }] forControlEvents:UIControlEventValueChanged];
+                  Slider(@"Smoothing", 1, 15, &g.smooth, &y, p);
+
+                  UILabel* d = [[UILabel alloc] initWithFrame:CGRectMake(12, y + 4, 250, 52)];
+                  d.numberOfLines = 4;
+                  d.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
+                  d.textColor = UIColor.systemTealColor;
+                  [p addSubview:d];
+                  self.dbg = d;
+
+                  CADisplayLink* dl = [CADisplayLink displayLinkWithTarget:self selector:@selector(loop:)];
+                  [dl addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
               }
-              if (sc) {
-                  self.windowScene = sc;
-              } else {
-                  self.frame = UIScreen.mainScreen.bounds;
-              }
+              return self;
+          }
 
-              self.windowLevel = 1000001;
-              self.backgroundColor = UIColor.clearColor;
-              self.opaque = NO;
-              UIViewController* vc = [UIViewController new];
-              vc.view.backgroundColor = UIColor.clearColor;
-              self.rootViewController = vc;
-              self.hidden = NO;
-
-              CGRect b = self.bounds;
-              if (CGRectIsEmpty(b)) b = UIScreen.mainScreen.bounds;
-
-              g_esp = [[EspView alloc] initWithFrame:b];
-              g_esp.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-              [vc.view addSubview:g_esp];
-
-              UIButton* t = [UIButton buttonWithType:UIButtonTypeCustom];
-              t.frame = CGRectMake(8, 130, 54, 54);
-              t.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
-              t.layer.cornerRadius = 27;
-              t.layer.borderWidth = 1.5;
-              t.layer.borderColor = UIColor.systemGreenColor.CGColor;
-              t.titleLabel.font = [UIFont boldSystemFontOfSize:16];
-              [t setTitle:@"FN" forState:UIControlStateNormal];
-              [t setTitleColor:UIColor.systemGreenColor forState:UIControlStateNormal];
-              [t addAction:[UIAction actionWithHandler:^(UIAction* a) {
-                  g_win.open = !g_win.open;
-                  g_win.panel.hidden = !g_win.open;
-              }] forControlEvents:UIControlEventTouchUpInside];
-              [vc.view addSubview:t];
-              self.tog = t;
-
-              UIView* p = [[UIView alloc] initWithFrame:CGRectMake(b.size.width - 280, 80, 274, 480)];
-              p.backgroundColor = [UIColor colorWithWhite:0 alpha:0.78];
-              p.layer.cornerRadius = 14;
-              p.hidden = YES;
-              [vc.view addSubview:p];
-              self.panel = p;
-
-              UILabel* hd = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, 250, 20)];
-              hd.text = @"FnMenu 12.61";
-              hd.textColor = UIColor.whiteColor;
-              hd.font = [UIFont boldSystemFontOfSize:14];
-              hd.userInteractionEnabled = YES;
-              [p addSubview:hd];
-              [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
-
-              float y = 32;
-              const char* titles[] = { "ESP", "Hitbox", "Dystans", "Aimbot", "Magic bullet" };
-              bool* vals[] = { &g.esp, &g.hb, &g.dist, &g.aim, &g.magic };
-              for (int i = 0; i < 5; i++) {
-                  UIButton* rb = Row([NSString stringWithUTF8String:titles[i]], vals[i]);
-                  rb.frame = CGRectMake(12, y, 250, 32);
-                  [p addSubview:rb];
-                  y += 34;
-              }
-              float fv = (float)g.fov;
-              UISlider* fs = Slider(@"FOV", 30, 420, &fv, &y, p);
-              [fs addAction:[UIAction actionWithHandler:^(UIAction* a) { g.fov = (int)((UISlider*)a.sender).value; }] forControlEvents:UIControlEventValueChanged];
-              Slider(@"Smoothing", 1, 15, &g.smooth, &y, p);
-
-              UILabel* d = [[UILabel alloc] initWithFrame:CGRectMake(12, y + 4, 250, 52)];
-              d.numberOfLines = 4;
-              d.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
-              d.textColor = UIColor.systemTealColor;
-              [p addSubview:d];
-              self.dbg = d;
-
-              CADisplayLink* dl = [CADisplayLink displayLinkWithTarget:self selector:@selector(loop:)];
-              [dl addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+          - (UIView*)hitTest:(CGPoint)p withEvent:(UIEvent*)e {
+              if (self.tog && CGRectContainsPoint(self.tog.frame, p)) return self.tog;
+              if (!self.open) return nil;
+              if (self.panel && CGRectContainsPoint(self.panel.frame, p)) return [super hitTest:p withEvent:e];
+              return nil;
           }
 
           - (void)drag:(UIPanGestureRecognizer*)gp {
@@ -659,36 +618,46 @@ jobs:
           }
 
           - (void)loop:(CADisplayLink*)l {
-              if (self.hidden) self.hidden = NO;
-              if (!self.tog.window) [self.rootViewController.view addSubview:self.tog];
-              if (!self.panel.window) [self.rootViewController.view addSubview:self.panel];
-
+              if (self.superview) [self.superview bringSubviewToFront:self];
               g_sw = (int)self.bounds.size.width;
               g_sh = (int)self.bounds.size.height;
               Tick();
-              [g_esp setNeedsDisplay];
+              [self.esp setNeedsDisplay];
               self.dbg.text = [NSString stringWithFormat:@"names %p world %p\nlvl %p pc %p\nactors %d gracze %d",
                                (void*)g_names, (void*)World(), (void*)r.level, (void*)LocalPC(), ActorCount(), g_plN];
           }
-          @end
 
-          static void bootLater(int tries) {
-              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                  if (g_win) return;
-                  if (UIApplication.sharedApplication.connectedScenes.count > 0 || tries > 4) {
-                      [MenuWin boot];
-                  } else {
-                      bootLater(tries + 1);
+          + (void)boot {
+              if (!g_ov) g_ov = [[Overlay alloc] initWithFrame:UIScreen.mainScreen.bounds];
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                  if (!g_ov) return;
+                  if (g_ov.superview) { [g_ov.superview bringSubviewToFront:g_ov]; [Overlay boot]; return; }
+
+                  UIWindow* best = nil;
+                  for (UIWindow* w in UIApplication.sharedApplication.windows) {
+                      if (w.isHidden || w.alpha < 0.05f) continue;
+                      if (w.bounds.size.width < 100.f) continue;
+                      if (w.isKeyWindow) { best = w; break; }
+                      if (!best) best = w;
                   }
+                  UIView* host = nil;
+                  if (best) host = best.rootViewController.view ? best.rootViewController.view : (UIView*)best;
+                  if (host) {
+                      g_ov.frame = host.bounds;
+                      [host addSubview:g_ov];
+                      [host bringSubviewToFront:g_ov];
+                  }
+                  [Overlay boot];
               });
           }
+          @end
 
           __attribute__((constructor))
           static void fn_init() {
-              NSLog(@"[FnMenu] dylib loaded");
+              NSLog(@"[FnMenu] dylib loaded, booting overlay");
               dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                   ParseImage();
-                  bootLater(0);
+                  [Overlay boot];
               });
           }
           XXCODE
