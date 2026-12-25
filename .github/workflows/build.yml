@@ -1,686 +1,768 @@
 name: build
-on:
-  push:
-  workflow_dispatch:
-
+on: [push, workflow_dispatch]
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-13
     steps:
       - uses: actions/checkout@v4
-      - uses: Randomblock1/theos-action@v1
-
-      - name: Generate project
+      - name: Build dylib
         run: |
-          cat > Makefile <<'EOF'
-          ARCHS = arm64
-          TARGET = iphone:clang:latest:15.0
-          include $(THEOS)/makefiles/common.mk
-          TWEAK_NAME = FnMenu
-          FnMenu_FILES = Tweak.mm
-          FnMenu_FRAMEWORKS = UIKit QuartzCore CoreGraphics
-          FnMenu_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
-          include $(THEOS_MAKE_PATH)/tweak.mk
-          EOF
-
-          cat > Tweak.mm <<'XXCODE'
+          cat > EzMenu.mm << 'SRC'
           #import <UIKit/UIKit.h>
+          #import <Foundation/Foundation.h>
           #import <QuartzCore/QuartzCore.h>
+          #import <CoreGraphics/CoreGraphics.h>
+          #import <mach/mach.h>
           #import <mach-o/dyld.h>
           #import <mach-o/loader.h>
-          #import <mach/mach.h>
-          #import <string.h>
-          #import <stdlib.h>
-          #import <math.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <math.h>
+
+          struct FVector {
+              float x, y, z;
+              FVector() : x(0), y(0), z(0) {}
+              FVector(float a, float b, float c) : x(a), y(b), z(c) {}
+              FVector operator+(const FVector &o) const { return FVector(x + o.x, y + o.y, z + o.z); }
+              FVector operator-(const FVector &o) const { return FVector(x - o.x, y - o.y, z - o.z); }
+              FVector operator*(float s) const { return FVector(x * s, y * s, z * s); }
+              float len() const { return sqrtf(x * x + y * y + z * z); }
+              bool ok() const { return isfinite(x) && isfinite(y) && isfinite(z); }
+          };
+          struct FRotator { float pitch, yaw, roll; };
 
           struct Cfg {
-              bool esp = true, box = true, hb = true, dist = true;
-              bool aim = false; int fov = 140; float smooth = 5.f; int bone = 0;
-              bool magic = true; float mspeed = 40000.f;
+              bool esp = false, box = true, name = true, dist = true;
+              bool aim = false, magic = false;
+              float fov = 45.0f, smooth = 4.0f;
+              int hitbox = 0;
           };
-          static Cfg g;
-          static const float D2R = 3.14159265f / 180.f;
-          static const float R2D = 180.f / 3.14159265f;
+          static Cfg g_Cfg;
 
-          struct Vec3 { float x, y, z; };
-          struct Rot  { float p, y, r; };
-          struct POV  { Vec3 loc; Rot rot; float fov; };
-          struct Pl   { Vec3 org, head, feet; float dist; };
+          enum { HB_HEAD = 0, HB_CHEST = 1, HB_PELVIS = 2 };
 
-          static uintptr_t g_base, g_text, g_textLen, g_data, g_dataLen;
-          static uintptr_t g_names, g_worldPtr;
-          static int g_classOff = 0x10, g_nameOff = 0x18, g_boundsOff = 0, g_povOff = 0, g_crotOff = 0;
+          static bool g_Ready = false;
+          static char g_Status[128] = "init";
 
-          static inline bool Valid(uintptr_t p) { return p > 0x100000000ULL && p < 0x10000000000ULL; }
-          template <class T> static inline T Rd(uintptr_t a) { return Valid(a) ? *(T*)a : T{}; }
-          template <class T> static inline void Wr(uintptr_t a, T v) { if (Valid(a)) *(T*)a = v; }
+          static vm_map_t gTask = MACH_PORT_NULL;
+          static uint64_t gTextStart = 0, gTextEnd = 0, gDataStart = 0, gDataEnd = 0;
 
-          static bool SafeRead(uintptr_t a, void* o, size_t n) {
+          static bool mem_read(uint64_t addr, void *out, size_t len) {
+              if (!addr || !out || !len) return false;
               vm_size_t got = 0;
-              return vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)n,
-                                       (vm_address_t)o, &got) == KERN_SUCCESS && got == (vm_size_t)n;
+              kern_return_t kr = mach_vm_read_overwrite(gTask, addr, len, (mach_vm_address_t)out, &got);
+              return kr == KERN_SUCCESS && got == len;
           }
+          static bool mem_write(uint64_t addr, const void *in, size_t len) {
+              if (!addr || !in || !len) return false;
+              return mach_vm_write(gTask, addr, (vm_offset_t)in, (mach_msg_type_number_t)len) == KERN_SUCCESS;
+          }
+          template <typename T> static inline T r(uint64_t a) { T v{}; mem_read(a, &v, sizeof(T)); return v; }
+          template <typename T> static inline bool w(uint64_t a, T v) { return mem_write(a, &v, sizeof(T)); }
 
-          static void ParseImage() {
-              g_base = (uintptr_t)_dyld_get_image_header(0);
-              if (!g_base) return;
-              auto* h = (mach_header_64*)g_base;
-              auto* c = (uint8_t*)(g_base + sizeof(mach_header_64));
-              for (uint32_t i = 0; i < h->ncmds; i++) {
-                  auto* lc = (load_command*)c;
+          static bool mem_init(void) {
+              gTask = mach_task_self();
+              const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(0);
+              intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+              if (!hdr) return false;
+              uint64_t cmd = (uint64_t)(hdr + 1);
+              for (uint32_t i = 0; i < hdr->ncmds; i++) {
+                  struct load_command *lc = (struct load_command *)cmd;
                   if (lc->cmd == LC_SEGMENT_64) {
-                      auto* s = (segment_command_64*)lc;
-                      if (!strcmp(s->segname, "__TEXT")) { g_text = g_base; g_textLen = s->vmsize; }
-                      if (!strncmp(s->segname, "__DATA", 6)) { g_data = g_base + s->vmaddr; g_dataLen = s->vmsize; }
+                      struct segment_command_64 *sc = (struct segment_command_64 *)lc;
+                      uint64_t s = sc->vmaddr + slide, e = s + sc->vmsize;
+                      if (!strcmp(sc->segname, "__TEXT")) { gTextStart = s; gTextEnd = e; }
+                      if (!strncmp(sc->segname, "__DATA", 6)) {
+                          if (!gDataStart || s < gDataStart) gDataStart = s;
+                          if (e > gDataEnd) gDataEnd = e;
+                      }
                   }
-                  c += lc->cmdsize;
+                  cmd += lc->cmdsize;
               }
-              if (!g_text) { g_text = g_base; g_textLen = 0x4000000; }
-              if (!g_data) { g_data = g_base; g_dataLen = 0x4000000; }
+              return gTextStart && gDataStart;
           }
 
-          static uintptr_t Scan(const char* sig, uintptr_t start, size_t len) {
-              uint8_t b[128]; int8_t m[128]; int n = 0;
-              const char* p = sig;
-              while (*p && n < 128) {
-                  while (*p == ' ') p++;
-                  if (!*p) break;
-                  if (*p == '?') { b[n] = 0; m[n] = -1; n++; while (*p && *p != ' ') p++; continue; }
-                  auto hv = [](char ch)->int { if (ch >= '0' && ch <= '9') return ch - '0';
-                      if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-                      if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10; return -1; };
-                  int hi = hv(p[0]), lo = hv(p[1]);
-                  if (hi < 0 || lo < 0) break;
-                  b[n] = (uint8_t)(hi * 16 + lo); m[n] = 0; n++; p += 2;
-              }
-              if (!n) return 0;
-              for (size_t i = 0; i + n < len; i++) {
-                  bool ok = true;
-                  for (int j = 0; j < n; j++)
-                      if (!m[j] && *(uint8_t*)(start + i + j) != b[j]) { ok = false; break; }
-                  if (ok) return start + i;
-              }
-              return 0;
+          static uint8_t *gNames = nullptr;
+          static void **gChunks = nullptr;
+          static int32_t gNum = 0;
+          static char gNameBuf[256];
+
+          static const char *NameEntry(int32_t idx) {
+              if (!gNames || idx < 0) return nullptr;
+              int32_t block = idx >> 16, off = idx & 0xFFFF;
+              uint64_t blk = r<uint64_t>((uint64_t)gNames + 0x10 + block * 8);
+              if (!blk) return nullptr;
+              uint16_t hdr = r<uint16_t>(blk + off);
+              if (hdr & 1) return nullptr;
+              int len = hdr >> 1;
+              if (len < 1 || len > 200) return nullptr;
+              if (!mem_read(blk + off + 2, gNameBuf, len)) return nullptr;
+              gNameBuf[len] = 0;
+              return gNameBuf;
           }
 
-          static uintptr_t Rip(uintptr_t at, int d, int l) { return at + l + *(int32_t*)(at + d); }
-
-          static const char* NameIdx(uint32_t i) {
-              static char buf[96];
-              if (!g_names || !i) return nullptr;
-              uintptr_t blk = Rd<uintptr_t>(g_names + 0x10 + (i >> 16) * 8);
-              if (!Valid(blk)) return nullptr;
-              auto* e = (uint16_t*)(blk + (uint64_t)(i & 0xFFFF) * 2);
-              uint16_t h = *e; int len = h >> 6; bool wide = h & 1;
-              if (!len || len > 90) return nullptr;
-              if (!wide) { memcpy(buf, e + 1, len); buf[len] = 0; }
-              else { auto* w = (uint16_t*)(e + 1); for (int k = 0; k < len; k++) buf[k] = (char)w[k]; buf[len] = 0; }
-              for (int k = 0; k < len; k++) if (buf[k] < 32 || buf[k] > 126) buf[k] = '?';
-              return buf;
-          }
-
-          static const char* Cls(uintptr_t o) {
-              if (!Valid(o) || !g_names) return nullptr;
-              uintptr_t c = Rd<uintptr_t>(o + g_classOff);
-              if (!Valid(c)) return nullptr;
-              return NameIdx(Rd<uint32_t>(c + g_nameOff));
-          }
-
-          static bool ClsHas(uintptr_t o, const char* s) { const char* c = Cls(o); return c && strstr(c, s); }
-
-          struct R { uintptr_t level, actorsData; int actorsCntOff; };
-          static R r;
-
-          static bool PoolOk(uintptr_t pool) {
-              uintptr_t b0 = 0;
-              if (!SafeRead(pool + 0x10, &b0, 8) || !Valid(b0)) return false;
-              char t[0x70];
-              if (!SafeRead(b0 + 0x10, t, sizeof t)) return false;
-              int pr = 0;
-              for (char ch : t) if (ch >= 32 && ch < 127) pr++;
-              return pr > 40;
-          }
-
-          static bool FindNames() {
-              static const char* sigs[] = {
-                  "48 8D 0D ? ? ? ? E8 ? ? ? ? 48 8B 0D",
-                  "48 8D 35 ? ? ? ? 48 8B 05",
-                  "48 8B 0D ? ? ? ? E8 ? ? ? ? 48 8B 5D",
-                  "48 8D 0D ? ? ? ? 48 89 4D",
-              };
-              for (auto s : sigs) {
-                  uintptr_t a = Scan(s, g_text, g_textLen);
-                  while (a) {
-                      uintptr_t p = Rip(a, 3, 7);
-                      if (Valid(p) && PoolOk(p)) { g_names = p; return true; }
-                      size_t off = a + 4 - g_text;
-                      a = Scan(s, a + 4, g_textLen > off ? g_textLen - off : 0);
+          static bool FindNames(void) {
+              const size_t CH = 0x100000;
+              uint8_t *buf = (uint8_t *)malloc(CH);
+              for (uint64_t a = gDataStart; a < gDataEnd; a += CH) {
+                  size_t len = (size_t)((gDataEnd - a) < CH ? (gDataEnd - a) : CH);
+                  if (!mem_read(a, buf, len)) continue;
+                  for (size_t o = 0; o + 0x40 < len; o += 8) {
+                      uint32_t cb = *(uint32_t *)(buf + o + 4);
+                      uint32_t cur = *(uint32_t *)(buf + o + 8);
+                      if (cb < 1 || cb > 8192) continue;
+                      if (cur < 16 || cur > 0x200000) continue;
+                      uint64_t b0 = *(uint64_t *)(buf + o + 0x10);
+                      uint64_t b1 = *(uint64_t *)(buf + o + 0x18);
+                      if (!b0 || !b1) continue;
+                      uint16_t hdr = 0;
+                      if (!mem_read(b0, &hdr, 2) || (hdr & 1)) continue;
+                      int l = hdr >> 1;
+                      if (l < 1 || l > 32) continue;
+                      char nm[33] = {0};
+                      if (!mem_read(b0 + 2, nm, l)) continue;
+                      bool bad = false;
+                      for (int i = 0; i < l; i++) if (nm[i] < 32 || nm[i] > 126) { bad = true; break; }
+                      if (bad) continue;
+                      gNames = (uint8_t *)(a + o);
+                      const char *n0 = NameEntry(0);
+                      if (n0 && !strcmp(n0, "None")) { free(buf); return true; }
+                      gNames = nullptr;
                   }
               }
-              for (uintptr_t q = g_data; q + 8 < g_data + g_dataLen; q += 8) {
-                  uintptr_t v = 0;
-                  if (!SafeRead(q, &v, 8) || !Valid(v)) continue;
-                  if (PoolOk(v)) { g_names = v; return true; }
-              }
+              free(buf);
               return false;
           }
 
-          static bool FindClassOffs(uintptr_t obj) {
-              static const int co[] = { 0x10, 0x08, 0x18, 0x20 };
-              static const int no[] = { 0x18, 0x10, 0x20, 0x28 };
-              for (int a : co) for (int b : no) {
-                  g_classOff = a; g_nameOff = b;
-                  if (ClsHas(obj, "World")) return true;
-              }
-              return false;
-          }
-
-          static bool FindWorld() {
-              static const char* sigs[] = {
-                  "48 8B 05 ? ? ? ? 48 8B 88 ? ? ? ? 48 85 C9 74",
-                  "48 8B 05 ? ? ? ? 48 8B 8B ? ? ? ? 48 85 C9",
-                  "48 8B 1D ? ? ? ? 48 85 DB 74",
-                  "48 8B 05 ? ? ? ? 48 85 C0 74 ? 48 8B 40",
-              };
-              for (auto s : sigs) {
-                  uintptr_t a = Scan(s, g_text, g_textLen);
-                  while (a) {
-                      uintptr_t p = Rip(a, 3, 7);
-                      if (Valid(p) && Valid(Rd<uintptr_t>(p)) && FindClassOffs(Rd<uintptr_t>(p))) { g_worldPtr = p; return true; }
-                      size_t off = a + 4 - g_text;
-                      a = Scan(s, a + 4, g_textLen > off ? g_textLen - off : 0);
+          static bool FindObjects(void) {
+              const size_t CH = 0x100000;
+              uint8_t *buf = (uint8_t *)malloc(CH);
+              for (uint64_t a = gDataStart; a < gDataEnd; a += CH) {
+                  size_t len = (size_t)((gDataEnd - a) < CH ? (gDataEnd - a) : CH);
+                  if (!mem_read(a, buf, len)) continue;
+                  for (size_t o = 0; o + 0x40 < len; o += 8) {
+                      uint64_t chunks = *(uint64_t *)(buf + o);
+                      int32_t maxe = *(int32_t *)(buf + o + 8);
+                      int32_t nume = *(int32_t *)(buf + o + 0xC);
+                      int32_t maxc = *(int32_t *)(buf + o + 0x10);
+                      if (!chunks || maxe < 0x10000 || nume < 0x1000 || nume > maxe) continue;
+                      if (maxc != ((maxe + 0xFFF) >> 12)) continue;
+                      uint64_t c0 = r<uint64_t>(chunks);
+                      if (!c0) continue;
+                      uint64_t obj = r<uint64_t>(c0);
+                      if (!obj) continue;
+                      uint64_t cls = r<uint64_t>(obj + 0x10);
+                      if (!cls) continue;
+                      const char *cn = NameEntry(r<int32_t>(cls + 0x18));
+                      if (!cn || cn[0] < 32) continue;
+                      gChunks = (void **)chunks;
+                      gNum = nume;
+                      free(buf);
+                      return true;
                   }
               }
-              for (uintptr_t q = g_data; q + 8 < g_data + g_dataLen; q += 8) {
-                  uintptr_t v = 0;
-                  if (!SafeRead(q, &v, 8) || !Valid(v)) continue;
-                  if (FindClassOffs(v)) { g_worldPtr = q; return true; }
-              }
+              free(buf);
               return false;
           }
 
-          static uintptr_t FindPtrCls(uintptr_t obj, int from, int to, const char* s) {
-              for (int o = from; o < to; o += 8) {
-                  uintptr_t p = Rd<uintptr_t>(obj + o);
-                  if (!Valid(p)) continue;
-                  if (ClsHas(p, s)) return p;
-              }
-              return 0;
-          }
-
-          static uintptr_t FindArray(uintptr_t obj, int from, int to, const char* elemCls, int* cntOff) {
-              for (int o = from; o < to; o += 8) {
-                  uintptr_t d = Rd<uintptr_t>(obj + o);
-                  int n = Rd<int>(obj + o + 8);
-                  if (!Valid(d) || n < 1 || n > 8000) continue;
-                  int lim = n < 3 ? n : 3, hits = 0;
-                  for (int i = 0; i < lim; i++) if (ClsHas(Rd<uintptr_t>(d + i * 8), elemCls)) hits++;
-                  if (hits == lim) { if (cntOff) *cntOff = o; return d; }
-              }
-              return 0;
-          }
-
-          static uintptr_t World() { return g_worldPtr ? Rd<uintptr_t>(g_worldPtr) : 0; }
-
-          static bool ResolveGraph() {
-              uintptr_t w = World();
-              if (!Valid(w)) return false;
-              if (r.level && !ClsHas(r.level, "Level")) { r = R{}; }
-              if (!r.level) {
-                  uintptr_t lv = FindPtrCls(w, 0x30, 0x300, "Level");
-                  if (!Valid(lv)) return false;
-                  r.level = lv;
-              }
-              if (!r.actorsData) {
-                  int co = 0;
-                  uintptr_t d = FindArray(r.level, 0x60, 0x300, "Actor", &co);
-                  if (!Valid(d)) return false;
-                  r.actorsData = d; r.actorsCntOff = co;
-              }
+          static bool sdk_init(void) {
+              if (gChunks && gNames) return true;
+              if (!gNames && !FindNames()) return false;
+              if (!gChunks && !FindObjects()) return false;
               return true;
           }
 
-          static int ActorCount() { return r.actorsData ? Rd<int>(r.level + r.actorsCntOff + 8) : 0; }
-
-          static uintptr_t ActorAt(int i) {
-              if (i >= ActorCount()) return 0;
-              return Rd<uintptr_t>(r.actorsData + i * 8);
+          static uint64_t sdk_object_at(int32_t idx) {
+              if (!gChunks || idx < 0 || idx >= gNum) return 0;
+              uint64_t chunk = r<uint64_t>((uint64_t)gChunks + (idx >> 12) * 8);
+              if (!chunk) return 0;
+              return r<uint64_t>(chunk + (idx & 0xFFF) * 0x10);
           }
+          static int32_t sdk_count(void) { return gNum; }
 
-          static uintptr_t LocalPC() {
-              uintptr_t w = World();
-              if (!Valid(w)) return 0;
-              uintptr_t gi = FindPtrCls(w, 0x80, 0x400, "GameInstance");
-              if (!Valid(gi)) return 0;
-              uintptr_t lp = FindArray(gi, 0x20, 0x80, "LocalPlayer", nullptr);
-              if (!Valid(lp)) return 0;
-              return FindPtrCls(Rd<uintptr_t>(lp), 0x20, 0x80, "PlayerController");
+          static const char *sdk_name(uint64_t obj) {
+              return obj ? NameEntry(r<int32_t>(obj + 0x18)) : nullptr;
           }
-
-          static bool BoundsOff(uintptr_t root) {
-              if (g_boundsOff) return true;
-              for (int o = 0x80; o < 0x400; o += 4) {
-                  Vec3 e = Rd<Vec3>(root + o + 0x0C);
-                  if (e.z > 40.f && e.z < 400.f && fabsf(e.x) < e.z * 2 && fabsf(e.y) < e.z * 2) { g_boundsOff = o; return true; }
+          static const char *sdk_class_name(uint64_t obj) {
+              if (!obj) return nullptr;
+              uint64_t c = r<uint64_t>(obj + 0x10);
+              return c ? NameEntry(r<int32_t>(c + 0x18)) : nullptr;
+          }
+          static bool sdk_isa(uint64_t obj, const char *cls) {
+              if (!obj) return false;
+              uint64_t c = r<uint64_t>(obj + 0x10);
+              for (int i = 0; c && i < 64; i++) {
+                  const char *n = NameEntry(r<int32_t>(c + 0x18));
+                  if (n && !strcmp(n, cls)) return true;
+                  c = r<uint64_t>(c + 0x30);
               }
               return false;
           }
-
-          static Vec3 ActorOrg(uintptr_t a, Vec3* ext) {
-              uintptr_t root = Rd<uintptr_t>(a + 0x130);
-              if (!Valid(root)) root = FindPtrCls(a, 0x80, 0x200, "SceneComponent");
-              if (!Valid(root) || !BoundsOff(root)) return {};
-              Vec3 o = Rd<Vec3>(root + g_boundsOff);
-              if (ext) *ext = Rd<Vec3>(root + g_boundsOff + 0x0C);
-              return o;
+          static uint64_t sdk_class(const char *name) {
+              for (int32_t i = 0; i < gNum; i++) {
+                  uint64_t o = sdk_object_at(i);
+                  if (!o) continue;
+                  const char *n = sdk_name(o);
+                  if (!n || strcmp(n, name)) continue;
+                  const char *cn = sdk_class_name(o);
+                  if (cn && !strcmp(cn, "Class")) return o;
+              }
+              return 0;
           }
-
-          static POV Cam() {
-              POV p{}; p.fov = 90.f;
-              uintptr_t pc = LocalPC();
-              if (!Valid(pc)) return p;
-              uintptr_t pcm = FindPtrCls(pc, 0x200, 0x500, "CameraManager");
-              if (!Valid(pcm)) return p;
-              if (!g_povOff) {
-                  for (int o = 0x1000; o < 0x1600; o += 4) {
-                      float f = Rd<float>(pcm + o);
-                      if (f < 60.f || f > 125.f) continue;
-                      Vec3 l = Rd<Vec3>(pcm + o - 0x28);
-                      Rot rr = Rd<Rot>(pcm + o - 0x1C);
-                      if (fabsf(l.x) < 300000.f && fabsf(rr.p) <= 90.f && fabsf(rr.y) <= 180.f) { g_povOff = o; break; }
+          static int32_t sdk_prop_offset(uint64_t cls, const char *prop) {
+              uint64_t f = r<uint64_t>(cls + 0x40);
+              for (int g = 0; f && g < 4096; g++) {
+                  const char *n = NameEntry(r<int32_t>(f + 0x28));
+                  if (n && !strcmp(n, prop)) return r<int32_t>(f + 0x44);
+                  f = r<uint64_t>(f + 0x20);
+              }
+              return -1;
+          }
+          static uint64_t sdk_func(uint64_t cls, const char *fn) {
+              uint64_t f = r<uint64_t>(cls + 0x40);
+              for (int g = 0; f && g < 8192; g++) {
+                  const char *n = NameEntry(r<int32_t>(f + 0x28));
+                  if (n && !strcmp(n, fn)) {
+                      const char *cn = sdk_class_name(f);
+                      if (cn && !strcmp(cn, "Function")) return f;
                   }
+                  f = r<uint64_t>(f + 0x20);
               }
-              if (g_povOff) {
-                  p.fov = Rd<float>(pcm + g_povOff);
-                  p.loc = Rd<Vec3>(pcm + g_povOff - 0x28);
-                  p.rot = Rd<Rot>(pcm + g_povOff - 0x1C);
+              return 0;
+          }
+          static int32_t sdk_field_of_class(uint64_t obj, const char *clsContains, uint32_t max) {
+              for (uint32_t o = 0; o < max; o += 8) {
+                  uint64_t p = r<uint64_t>(obj + o);
+                  if (p < 0x10000) continue;
+                  uint64_t c = r<uint64_t>(p + 0x10);
+                  if (!c) continue;
+                  const char *n = NameEntry(r<int32_t>(c + 0x18));
+                  if (n && strstr(n, clsContains)) return (int32_t)o;
               }
-              return p;
+              return -1;
           }
 
-          static bool W2S(const Vec3& w, const POV& p, int sw, int sh, Vec3& o) {
-              Vec3 d{ w.x - p.loc.x, w.y - p.loc.y, w.z - p.loc.z };
-              float cy = cosf(-p.rot.y * D2R), sy = sinf(-p.rot.y * D2R);
-              Vec3 a{ d.x * cy - d.y * sy, d.x * sy + d.y * cy, d.z };
-              float cp = cosf(-p.rot.p * D2R), sp = sinf(-p.rot.p * D2R);
-              Vec3 b{ a.x * cp - a.z * sp, a.y, a.x * sp + a.z * cp };
-              if (b.x < 1.f) return false;
-              float ty = tanf(p.fov * D2R * 0.5f), tx = ty * ((float)sw / (float)sh);
-              o.x = sw * 0.5f + (b.y / (b.x * tx)) * sw * 0.5f;
-              o.y = sh * 0.5f - (b.z / (b.x * ty)) * sh * 0.5f;
-              o.z = b.x;
-              return true;
+          static int32_t off_WorldGI = -1, off_GILocal = -1, off_LPController = -1;
+          static int32_t off_PCCamMgr = -1, off_CamCache = -1, off_ControlRot = -1;
+          static int32_t off_WorldGS = -1, off_GSPlayers = -1, off_PSPawn = -1;
+          static int32_t off_PCPawn = -1, off_ActorRoot = -1, off_CompLoc = -1;
+          static int32_t off_Func = -1, off_TStart = -1, off_TEnd = -1;
+
+          static uint64_t g_World = 0, g_PC = 0, g_LocalPawn = 0, g_Target = 0;
+          static FVector g_CamLoc;
+          static FRotator g_CamRot;
+          static float g_FOV = 90.0f;
+
+          static uint64_t G_PC(void) { return g_PC; }
+          static uint64_t G_LocalPawn(void) { return g_LocalPawn; }
+          static int32_t G_OffControlRot(void) { return off_ControlRot; }
+          static int32_t G_OffFunc(void) { return off_Func; }
+          static void G_SetFuncOff(int32_t o) { off_Func = o; }
+          static int32_t G_OffTraceStart(void) { return off_TStart; }
+          static int32_t G_OffTraceEnd(void) { return off_TEnd; }
+          static void G_SetTraceOffs(int32_t s, int32_t e) { off_TStart = s; off_TEnd = e; }
+          static bool G_TraceReady(void) { return off_TStart >= 0 && off_TEnd >= 0; }
+          static int32_t G_OffPlayers(void) { return off_GSPlayers; }
+          static int32_t G_OffPSPawn(void) { return off_PSPawn; }
+
+          static uint64_t G_GameState(void) {
+              return (g_World && off_WorldGS >= 0) ? r<uint64_t>(g_World + off_WorldGS) : 0;
+          }
+          static FVector G_PawnLoc(uint64_t pawn) {
+              uint64_t root = pawn ? r<uint64_t>(pawn + off_ActorRoot) : 0;
+              return root ? r<FVector>(root + off_CompLoc) : FVector();
           }
 
-          static Pl g_pl[80];
-          static int g_plN;
-          static POV g_cam;
-          static uintptr_t g_seen[512];
-          static int g_seenN;
-          static uintptr_t g_pawn;
-
-          static bool Seen(uintptr_t p) { for (int i = 0; i < g_seenN; i++) if (g_seen[i] == p) return true; return false; }
-          static void MarkSeen(uintptr_t p) {
-              if (g_seenN < 512) g_seen[g_seenN++] = p;
-              else { memmove(g_seen, g_seen + 1, 8 * 511); g_seen[511] = p; }
-          }
-
-          static void Collect() {
-              g_plN = 0;
-              int n = ActorCount();
-              if (n < 0 || n > 8000) n = 0;
-              uintptr_t pc = LocalPC();
-              g_pawn = Valid(pc) ? FindPtrCls(pc, 0x200, 0x400, "Pawn") : 0;
-
-              for (int i = 0; i < n; i++) {
-                  uintptr_t a = ActorAt(i);
-                  if (!Valid(a) || a == g_pawn) continue;
-                  const char* c = Cls(a);
-                  if (!c || !strstr(c, "PlayerPawn")) continue;
-                  Vec3 ext; Vec3 org = ActorOrg(a, &ext);
-                  if (ext.z < 40.f) continue;
-                  if (g_plN >= 80) break;
-                  Pl& p = g_pl[g_plN++];
-                  p.org = org;
-                  p.feet = { org.x, org.y, org.z - ext.z };
-                  p.head = { org.x, org.y, org.z + ext.z * 0.92f };
-                  float dx = org.x - g_cam.loc.x, dy = org.y - g_cam.loc.y, dz = org.z - g_cam.loc.z;
-                  p.dist = sqrtf(dx * dx + dy * dy + dz * dz) / 100.f;
-              }
-          }
-
-          static bool DirToBest(const Vec3& from, Vec3& dir) {
-              float best = 1e9f; int bi = -1;
-              for (int i = 0; i < g_plN; i++) {
-                  float dx = g_pl[i].head.x - from.x, dy = g_pl[i].head.y - from.y, dz = g_pl[i].head.z - from.z;
-                  float d = sqrtf(dx * dx + dy * dy + dz * dz);
-                  if (d < best) { best = d; bi = i; }
-              }
-              if (bi < 0 || best < 1.f) return false;
-              dir = { g_pl[bi].head.x - from.x, g_pl[bi].head.y - from.y, g_pl[bi].head.z - from.z };
-              float l = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
-              if (l < 1.f) return false;
-              dir = { dir.x / l, dir.y / l, dir.z / l };
-              return true;
-          }
-
-          static void Retarget(uintptr_t proj) {
-              Vec3 org = ActorOrg(proj, nullptr);
-              Vec3 dir;
-              if (!DirToBest(org, dir)) return;
-              uintptr_t comp = FindPtrCls(proj, 0x200, 0x800, "ProjectileMovement");
-              if (!Valid(comp)) comp = FindPtrCls(proj, 0x200, 0x800, "MovementComponent");
-              if (!Valid(comp)) return;
-              int bestOff = 0; float bestMag = 0;
-              for (int o = 0x80; o < 0x220; o += 4) {
-                  Vec3 v = Rd<Vec3>(comp + o);
-                  float m = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
-                  if (m > 200.f && m < 300000.f && m > bestMag) { bestMag = m; bestOff = o; }
-              }
-              if (!bestOff) return;
-              float sp = bestMag > 8000.f ? bestMag : g.mspeed;
-              if (sp < g.mspeed) sp = g.mspeed;
-              Wr<Vec3>(comp + bestOff, Vec3{ dir.x * sp, dir.y * sp, dir.z * sp });
-          }
-
-          static void MagicPass() {
-              if (!g.magic) return;
-              int n = ActorCount();
-              if (n < 0 || n > 8000) return;
-              for (int i = 0; i < n; i++) {
-                  uintptr_t a = ActorAt(i);
-                  if (!Valid(a) || Seen(a)) continue;
-                  const char* c = Cls(a);
-                  if (!c || !strstr(c, "Projectile")) continue;
-                  MarkSeen(a);
-                  Retarget(a);
-              }
-          }
-
-          static uintptr_t ControlRot(uintptr_t pc) {
-              if (g_crotOff) return pc + g_crotOff;
-              for (int o = 0x200; o < 0x380; o += 4) {
-                  Rot t = Rd<Rot>(pc + o);
-                  if (fabsf(t.p) > 90.f || fabsf(t.y) > 360.f || fabsf(t.r) > 1.f) continue;
-                  float dy = fabsf(t.y - g_cam.rot.y);
-                  if (dy > 180.f) dy = 360.f - dy;
-                  if (dy < 12.f && fabsf(t.p - g_cam.rot.p) < 15.f) { g_crotOff = o; return pc + o; }
+          static uint64_t FindWorld(void) {
+              for (int32_t i = 0; i < sdk_count(); i++) {
+                  uint64_t o = sdk_object_at(i);
+                  if (!o) continue;
+                  const char *cn = sdk_class_name(o);
+                  if (!cn || strcmp(cn, "World")) continue;
+                  if (sdk_field_of_class(o, "GameInstance", 0x800) >= 0) return o;
               }
               return 0;
           }
 
-          static void Aim(int sw, int sh) {
-              if (!g.aim || !g_plN) return;
-              uintptr_t pc = LocalPC();
-              if (!Valid(pc)) return;
-              float best = 1e9f; int bi = -1;
-              for (int i = 0; i < g_plN; i++) {
-                  Vec3 t = g_pl[i].feet;
-                  float h = g_pl[i].head.z - g_pl[i].feet.z;
-                  t.z += h * (g.bone == 0 ? 0.92f : g.bone == 1 ? 0.78f : 0.55f);
-                  Vec3 s;
-                  if (!W2S(t, g_cam, sw, sh, s)) continue;
-                  float dx = s.x - sw * 0.5f, dy = s.y - sh * 0.5f, d = sqrtf(dx * dx + dy * dy);
-                  if (d > g.fov || d >= best) continue;
-                  best = d; bi = i;
-              }
-              if (bi < 0) return;
-              uintptr_t crot = ControlRot(pc);
-              if (!crot) return;
-              Vec3 t = g_pl[bi].feet;
-              float h = g_pl[bi].head.z - g_pl[bi].feet.z;
-              t.z += h * (g.bone == 0 ? 0.92f : g.bone == 1 ? 0.78f : 0.55f);
-              Vec3 d{ t.x - g_cam.loc.x, t.y - g_cam.loc.y, t.z - g_cam.loc.z };
-              Rot want;
-              want.p = -atan2f(d.z, sqrtf(d.x * d.x + d.y * d.y)) * R2D;
-              want.y = atan2f(d.y, d.x) * R2D;
-              want.r = 0;
-              Rot cur = Rd<Rot>(crot);
-              float k = 1.f / (g.smooth < 1.f ? 1.f : g.smooth);
-              Wr<Rot>(crot, Rot{ cur.p + (want.p - cur.p) * k, cur.y + (want.y - cur.y) * k, 0.f });
+          static uint64_t ReadArrayFirst(uint64_t holder, int32_t off, const char *clsContains) {
+              uint64_t data = r<uint64_t>(holder + off);
+              int32_t num = r<int32_t>(holder + off + 8);
+              if (!data || num < 1 || num > 64) return 0;
+              uint64_t first = r<uint64_t>(data);
+              if (!first) return 0;
+              const char *cn = sdk_class_name(first);
+              if (!cn || !strstr(cn, clsContains)) return 0;
+              return first;
+          }
+          static int32_t FindArrayOf(uint64_t holder, const char *clsContains) {
+              for (uint32_t o = 0; o < 0x800; o += 8)
+                  if (ReadArrayFirst(holder, (int32_t)o, clsContains)) return (int32_t)o;
+              return -1;
           }
 
-          static int g_sw = 400, g_sh = 800;
-          static CFAbsoluteTime g_lastTry;
-
-          static void Tick() {
-              if (!g_worldPtr) {
-                  CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-                  if (now - g_lastTry < 1.5) return;
-                  g_lastTry = now;
-                  if (!g_names) FindNames();
-                  if (g_names && !g_worldPtr) FindWorld();
-                  if (!g_worldPtr) return;
-              }
-              if (!ResolveGraph()) return;
-              g_cam = Cam();
-              Collect();
-              MagicPass();
-              Aim(g_sw, g_sh);
+          static bool G_Camera(FVector *loc, FRotator *rot, float *fov) {
+              if (!g_Ready) return false;
+              uint64_t mgr = r<uint64_t>(g_PC + off_PCCamMgr);
+              if (!mgr) return false;
+              uint64_t base = mgr + off_CamCache;
+              FVector l = r<FVector>(base + 0x10);
+              FRotator rr = r<FRotator>(base + 0x1C);
+              float f = r<float>(base + 0x28);
+              if (!l.ok() || f < 20) return false;
+              g_CamLoc = l; g_CamRot = rr; g_FOV = f;
+              if (loc) *loc = l;
+              if (rot) *rot = rr;
+              if (fov) *fov = f;
+              return true;
           }
 
-          @interface EspView : UIView @end
-          @interface Overlay : UIView
-          @property (nonatomic) BOOL open;
-          @property (nonatomic, strong) UIButton* tog;
-          @property (nonatomic, strong) UIView* panel;
-          @property (nonatomic, strong) UILabel* dbg;
-          @property (nonatomic, strong) EspView* esp;
-          + (void)boot;
-          @end
+          static bool G_WorldToScreen(const FVector &wp, float *sx, float *sy) {
+              if (!G_Camera(nullptr, nullptr, nullptr)) return false;
+              float pr = g_CamRot.pitch * (float)M_PI / 180.0f;
+              float yr = g_CamRot.yaw * (float)M_PI / 180.0f;
+              FVector fwd(cosf(pr) * cosf(yr), cosf(pr) * sinf(yr), sinf(pr));
+              FVector rgt(-sinf(yr), cosf(yr), 0);
+              FVector up(fwd.y * rgt.z - fwd.z * rgt.y,
+                         fwd.z * rgt.x - fwd.x * rgt.z,
+                         fwd.x * rgt.y - fwd.y * rgt.x);
 
-          static Overlay* g_ov;
+              FVector d = wp - g_CamLoc;
+              float z = d.x * fwd.x + d.y * fwd.y + d.z * fwd.z;
+              if (z < 1.0f) return false;
+              float x = d.x * rgt.x + d.y * rgt.y + d.z * rgt.z;
+              float y = d.x * up.x + d.y * up.y + d.z * up.z;
 
-          @implementation EspView
+              float th = tanf(g_FOV * (float)M_PI / 360.0f);
+              CGRect b = UIScreen.mainScreen.bounds;
+              float aspect = b.size.width / b.size.height;
+              *sx = (b.size.width * 0.5f) * (1.0f + x / (z * th * aspect));
+              *sy = (b.size.height * 0.5f) * (1.0f - y / (z * th));
+              return true;
+          }
+
+          static FVector G_AimPoint(uint64_t pawn) {
+              FVector l = G_PawnLoc(pawn);
+              float h = (g_Cfg.hitbox == HB_HEAD) ? 78.0f : (g_Cfg.hitbox == HB_CHEST) ? 40.0f : 12.0f;
+              return FVector(l.x, l.y, l.z + h);
+          }
+          static float G_Dist(uint64_t pawn) {
+              FVector l = G_PawnLoc(pawn);
+              return (l - g_CamLoc).len() / 100.0f;
+          }
+
+          static void game_resolve(void) {
+              if (g_Ready) return;
+              strcpy(g_Status, "mem");
+              if (!mem_init()) { strcpy(g_Status, "mem fail"); return; }
+              strcpy(g_Status, "names");
+              if (!sdk_init()) { strcpy(g_Status, "sdk fail"); return; }
+              strcpy(g_Status, "world");
+              g_World = FindWorld();
+              if (!g_World) { strcpy(g_Status, "world fail"); return; }
+
+              off_WorldGI = sdk_field_of_class(g_World, "GameInstance", 0x800);
+              if (off_WorldGI < 0) { strcpy(g_Status, "GI fail"); return; }
+              uint64_t gi = r<uint64_t>(g_World + off_WorldGI);
+
+              off_GILocal = FindArrayOf(gi, "LocalPlayer");
+              if (off_GILocal < 0) { strcpy(g_Status, "LP fail"); return; }
+              uint64_t lp = ReadArrayFirst(gi, off_GILocal, "LocalPlayer");
+
+              off_LPController = sdk_field_of_class(lp, "PlayerController", 0x600);
+              if (off_LPController < 0) { strcpy(g_Status, "PC fail"); return; }
+              g_PC = r<uint64_t>(lp + off_LPController);
+
+              off_PCPawn = sdk_field_of_class(g_PC, "Pawn", 0x800);
+              if (off_PCPawn < 0) { strcpy(g_Status, "pawn fail"); return; }
+              g_LocalPawn = r<uint64_t>(g_PC + off_PCPawn);
+
+              off_PCCamMgr = sdk_field_of_class(g_PC, "PlayerCameraManager", 0x800);
+              if (off_PCCamMgr < 0) { strcpy(g_Status, "camMgr fail"); return; }
+              uint64_t mgr = r<uint64_t>(g_PC + off_PCCamMgr);
+
+              off_ActorRoot = sdk_field_of_class(g_LocalPawn, "SceneComponent", 0x600);
+              if (off_ActorRoot < 0) { strcpy(g_Status, "root fail"); return; }
+              uint64_t root = r<uint64_t>(g_LocalPawn + off_ActorRoot);
+
+              for (uint32_t o = 0; o < 0x400 && off_CamCache < 0; o += 4) {
+                  float fov = r<float>(mgr + o + 0x28);
+                  if (fov < 40 || fov > 130) continue;
+                  FVector l = r<FVector>(mgr + o + 0x10);
+                  if (!l.ok()) continue;
+                  float pitch = r<float>(mgr + o + 0x1C);
+                  float yaw = r<float>(mgr + o + 0x20);
+                  if (pitch < -90 || pitch > 90 || yaw < -180 || yaw > 180) continue;
+                  off_CamCache = (int32_t)o;
+              }
+              if (off_CamCache < 0) { strcpy(g_Status, "cam fail"); return; }
+
+              FVector cam = r<FVector>(mgr + off_CamCache + 0x10);
+              for (uint32_t o = 0; o < 0x400 && off_CompLoc < 0; o += 4) {
+                  FVector v = r<FVector>(root + o);
+                  if (!v.ok()) continue;
+                  if ((v - cam).len() < 400.0f) off_CompLoc = (int32_t)o;
+              }
+              if (off_CompLoc < 0) { strcpy(g_Status, "loc fail"); return; }
+
+              FRotator cr = r<FRotator>(mgr + off_CamCache + 0x1C);
+              for (uint32_t o = 0; o < 0x800 && off_ControlRot < 0; o += 4) {
+                  float p = r<float>(g_PC + o), y = r<float>(g_PC + o + 4);
+                  if (fabsf(p - cr.pitch) < 4.0f && fabsf(y - cr.yaw) < 4.0f) off_ControlRot = (int32_t)o;
+              }
+              if (off_ControlRot < 0) { strcpy(g_Status, "ctrlRot fail"); return; }
+
+              off_WorldGS = sdk_field_of_class(g_World, "GameState", 0x800);
+              if (off_WorldGS < 0) { strcpy(g_Status, "GS fail"); return; }
+              uint64_t gs = r<uint64_t>(g_World + off_WorldGS);
+              off_GSPlayers = FindArrayOf(gs, "PlayerState");
+              if (off_GSPlayers < 0) { strcpy(g_Status, "PS fail"); return; }
+
+              uint64_t ps = ReadArrayFirst(gs, off_GSPlayers, "PlayerState");
+              off_PSPawn = sdk_field_of_class(ps, "Pawn", 0x800);
+              if (off_PSPawn < 0) { strcpy(g_Status, "psPawn fail"); return; }
+
+              strcpy(g_Status, "OK");
+              g_Ready = true;
+          }
+
+          struct Ent { float x1, y1, x2, y2; char label[64]; };
+          static Ent g_Ents[64];
+          static int g_EntCount = 0;
+          static UIView *g_EspView = nil;
+
+          @interface EspLayer : UIView @end
+          @implementation EspLayer
           - (instancetype)initWithFrame:(CGRect)f {
               if ((self = [super initWithFrame:f])) {
                   self.backgroundColor = UIColor.clearColor;
                   self.userInteractionEnabled = NO;
-                  self.opaque = NO;
               }
               return self;
           }
-          - (void)drawRect:(CGRect)rc {
+          - (void)drawRect:(CGRect)rect {
               CGContextRef c = UIGraphicsGetCurrentContext();
-              float w = self.bounds.size.width, h = self.bounds.size.height;
-              if (g.esp) {
-                  for (int i = 0; i < g_plN; i++) {
-                      Vec3 a, b;
-                      if (!W2S(g_pl[i].feet, g_cam, w, h, a)) continue;
-                      if (!W2S(g_pl[i].head, g_cam, w, h, b)) continue;
-                      float bh = a.y - b.y;
-                      if (bh < 4) continue;
-                      float bw = bh * 0.45f, x = b.x - bw * 0.5f, y = b.y;
+              for (int i = 0; i < g_EntCount; i++) {
+                  Ent *e = &g_Ents[i];
+                  if (g_Cfg.box) {
                       CGContextSetStrokeColorWithColor(c, UIColor.greenColor.CGColor);
-                      CGContextSetLineWidth(c, 1.3f);
-                      CGContextStrokeRect(c, CGRectMake(x, y, bw, bh));
-                      if (g.hb) {
-                          CGContextSetStrokeColorWithColor(c, UIColor.redColor.CGColor);
-                          CGContextStrokeEllipseInRect(c, CGRectMake(b.x - bw * 0.17f, y - bw * 0.34f, bw * 0.34f, bw * 0.34f));
-                          CGContextStrokeRect(c, CGRectMake(x + bw * 0.15f, y + bh * 0.28f, bw * 0.7f, bh * 0.36f));
-                      }
-                      if (g.dist) {
-                          [[NSString stringWithFormat:@"%.0fm", g_pl[i].dist] drawAtPoint:CGPointMake(x, y + bh + 1)
-                              withAttributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:9],
-                                                NSForegroundColorAttributeName: UIColor.yellowColor }];
-                      }
+                      CGContextSetLineWidth(c, 1.2f);
+                      CGContextStrokeRect(c, CGRectMake(e->x1, e->y1, e->x2 - e->x1, e->y2 - e->y1));
+                  }
+                  if (g_Cfg.name && e->label[0]) {
+                      [@(e->label) drawAtPoint:CGPointMake(e->x1, e->y1 - 14)
+                                withAttributes:@{ NSFontAttributeName: [UIFont boldSystemFontOfSize:10],
+                                                  NSForegroundColorAttributeName: UIColor.whiteColor }];
                   }
               }
-              CGContextSetStrokeColorWithColor(c, [UIColor colorWithWhite:1 alpha:0.22].CGColor);
-              CGContextStrokeEllipseInRect(c, CGRectMake(w / 2 - g.fov / 2, h / 2 - g.fov / 2, g.fov, g.fov));
           }
           @end
 
-          static UIButton* Row(NSString* t, bool* v) {
-              UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
-              b.frame = CGRectMake(12, 0, 250, 32);
-              b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-              __weak UIButton* wb = b;
-              void (^up)(void) = ^{
-                  [wb setTitle:[NSString stringWithFormat:@"%@  %@", t, *v ? @"ON" : @"OFF"] forState:UIControlStateNormal];
-                  [wb setTitleColor:*v ? UIColor.systemGreenColor : UIColor.systemGrayColor forState:UIControlStateNormal];
-              };
-              [b addAction:[UIAction actionWithHandler:^(UIAction* a) { *v = !*v; up(); }] forControlEvents:UIControlEventTouchUpInside];
-              up();
-              return b;
+          static bool ValidPawn(uint64_t p, uint64_t local) {
+              return p && p != local && sdk_isa(p, "Pawn");
           }
 
-          static UISlider* Slider(NSString* t, float lo, float hi, float* val, float* y, UIView* p) {
-              UILabel* l = [[UILabel alloc] initWithFrame:CGRectMake(12, *y, 250, 14)];
-              l.text = t; l.font = [UIFont systemFontOfSize:10]; l.textColor = UIColor.lightGrayColor;
-              [p addSubview:l];
-              *y += 15;
-              UISlider* s = [[UISlider alloc] initWithFrame:CGRectMake(12, *y, 250, 26)];
-              s.minimumValue = lo; s.maximumValue = hi; s.value = *val;
-              [s addAction:[UIAction actionWithHandler:^(UIAction* a) { *val = ((UISlider*)a.sender).value; }] forControlEvents:UIControlEventValueChanged];
-              [p addSubview:s];
-              *y += 28;
-              return s;
-          }
-
-          @implementation Overlay
-          - (instancetype)initWithFrame:(CGRect)f {
-              if ((self = [super initWithFrame:f])) {
-                  self.backgroundColor = UIColor.clearColor;
-                  self.opaque = NO;
-                  self.userInteractionEnabled = YES;
-                  self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-
-                  self.esp = [[EspView alloc] initWithFrame:self.bounds];
-                  self.esp.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-                  [self addSubview:self.esp];
-
-                  UIButton* t = [UIButton buttonWithType:UIButtonTypeCustom];
-                  t.frame = CGRectMake(10, 140, 58, 58);
-                  t.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
-                  t.layer.cornerRadius = 29;
-                  t.layer.borderWidth = 2;
-                  t.layer.borderColor = UIColor.systemGreenColor.CGColor;
-                  t.titleLabel.font = [UIFont boldSystemFontOfSize:17];
-                  [t setTitle:@"FN" forState:UIControlStateNormal];
-                  [t setTitleColor:UIColor.systemGreenColor forState:UIControlStateNormal];
-                  [t addAction:[UIAction actionWithHandler:^(UIAction* a) {
-                      g_ov.open = !g_ov.open;
-                      g_ov.panel.hidden = !g_ov.open;
-                      t.backgroundColor = g_ov.open ? UIColor.systemGreenColor : [UIColor colorWithWhite:0 alpha:0.65];
-                      [t setTitleColor:g_ov.open ? UIColor.blackColor : UIColor.systemGreenColor forState:UIControlStateNormal];
-                  }] forControlEvents:UIControlEventTouchUpInside];
-                  [self addSubview:t];
-                  self.tog = t;
-
-                  UIView* p = [[UIView alloc] initWithFrame:CGRectMake(f.size.width - 284, 70, 274, 480)];
-                  p.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8];
-                  p.layer.cornerRadius = 14;
-                  p.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-                  p.hidden = YES;
-                  [self addSubview:p];
-                  self.panel = p;
-
-                  UILabel* hd = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, 250, 20)];
-                  hd.text = @"FnMenu 12.61";
-                  hd.textColor = UIColor.whiteColor;
-                  hd.font = [UIFont boldSystemFontOfSize:14];
-                  hd.userInteractionEnabled = YES;
-                  [p addSubview:hd];
-                  [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
-
-                  float y = 32;
-                  const char* titles[] = { "ESP", "Hitbox", "Dystans", "Aimbot", "Magic bullet" };
-                  bool* vals[] = { &g.esp, &g.hb, &g.dist, &g.aim, &g.magic };
-                  for (int i = 0; i < 5; i++) {
-                      UIButton* rb = Row([NSString stringWithUTF8String:titles[i]], vals[i]);
-                      rb.frame = CGRectMake(12, y, 250, 32);
-                      [p addSubview:rb];
-                      y += 34;
-                  }
-                  float fv = (float)g.fov;
-                  UISlider* fs = Slider(@"FOV", 30, 420, &fv, &y, p);
-                  [fs addAction:[UIAction actionWithHandler:^(UIAction* a) { g.fov = (int)((UISlider*)a.sender).value; }] forControlEvents:UIControlEventValueChanged];
-                  Slider(@"Smoothing", 1, 15, &g.smooth, &y, p);
-
-                  UILabel* d = [[UILabel alloc] initWithFrame:CGRectMake(12, y + 4, 250, 52)];
-                  d.numberOfLines = 4;
-                  d.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
-                  d.textColor = UIColor.systemTealColor;
-                  [p addSubview:d];
-                  self.dbg = d;
-
-                  CADisplayLink* dl = [CADisplayLink displayLinkWithTarget:self selector:@selector(loop:)];
-                  [dl addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+          static void CollectEnemies(uint64_t *out, int *count) {
+              *count = 0;
+              uint64_t gs = G_GameState();
+              if (!gs) return;
+              int32_t off = G_OffPlayers();
+              uint64_t data = r<uint64_t>(gs + off);
+              int32_t num = r<int32_t>(gs + off + 8);
+              if (!data || num < 1 || num > 64) return;
+              uint64_t local = G_LocalPawn();
+              int32_t offPawn = G_OffPSPawn();
+              for (int i = 0; i < num; i++) {
+                  uint64_t ps = r<uint64_t>(data + i * 8);
+                  if (!ps) continue;
+                  uint64_t pawn = r<uint64_t>(ps + offPawn);
+                  if (!ValidPawn(pawn, local)) continue;
+                  if (*count < 64) out[(*count)++] = pawn;
               }
-              return self;
           }
 
-          - (UIView*)hitTest:(CGPoint)p withEvent:(UIEvent*)e {
-              if (self.tog && CGRectContainsPoint(self.tog.frame, p)) return self.tog;
-              if (!self.open) return nil;
-              if (self.panel && CGRectContainsPoint(self.panel.frame, p)) return [super hitTest:p withEvent:e];
-              return nil;
-          }
+          typedef void (*ExecFn)(uint64_t, uint64_t, uint64_t);
+          static ExecFn g_OrigTrace = nullptr;
 
-          - (void)drag:(UIPanGestureRecognizer*)gp {
-              CGPoint d = [gp translationInView:self];
-              CGRect f = self.panel.frame;
-              f.origin.x += d.x;
-              f.origin.y += d.y;
-              self.panel.frame = f;
-              [gp setTranslation:CGPointZero inView:self];
-          }
-
-          - (void)loop:(CADisplayLink*)l {
-              if (self.superview) [self.superview bringSubviewToFront:self];
-              g_sw = (int)self.bounds.size.width;
-              g_sh = (int)self.bounds.size.height;
-              Tick();
-              [self.esp setNeedsDisplay];
-              self.dbg.text = [NSString stringWithFormat:@"names %p world %p\nlvl %p pc %p\nactors %d gracze %d",
-                               (void*)g_names, (void*)World(), (void*)r.level, (void*)LocalPC(), ActorCount(), g_plN];
-          }
-
-          + (void)boot {
-              if (!g_ov) g_ov = [[Overlay alloc] initWithFrame:UIScreen.mainScreen.bounds];
-              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                  if (!g_ov) return;
-                  if (g_ov.superview) { [g_ov.superview bringSubviewToFront:g_ov]; [Overlay boot]; return; }
-
-                  UIWindow* best = nil;
-                  for (UIWindow* w in UIApplication.sharedApplication.windows) {
-                      if (w.isHidden || w.alpha < 0.05f) continue;
-                      if (w.bounds.size.width < 100.f) continue;
-                      if (w.isKeyWindow) { best = w; break; }
-                      if (!best) best = w;
+          static void DetourTrace(uint64_t self, uint64_t frame, uint64_t result) {
+              if (g_Cfg.magic && g_Target && G_TraceReady()) {
+                  uint64_t locals = r<uint64_t>(frame + 0x18);
+                  FVector cam;
+                  if (locals && G_Camera(&cam, nullptr, nullptr)) {
+                      FVector t = G_AimPoint(g_Target);
+                      FVector dir = t - cam;
+                      float l = dir.len();
+                      if (l > 1) dir = dir * (1.0f / l);
+                      w<FVector>(locals + G_OffTraceStart(), t - dir * 40.0f);
+                      w<FVector>(locals + G_OffTraceEnd(), t + dir * 40.0f);
                   }
-                  UIView* host = nil;
-                  if (best) host = best.rootViewController.view ? best.rootViewController.view : (UIView*)best;
-                  if (host) {
-                      g_ov.frame = host.bounds;
-                      [host addSubview:g_ov];
-                      [host bringSubviewToFront:g_ov];
+              }
+              if (g_OrigTrace) g_OrigTrace(self, frame, result);
+          }
+
+          static void InstallHooks(void) {
+              if (g_OrigTrace) return;
+              uint64_t wcls = sdk_class("World");
+              if (!wcls) return;
+              uint64_t fn = sdk_func(wcls, "LineTraceSingleByChannel");
+              if (!fn) fn = sdk_func(wcls, "LineTraceSingle");
+              if (!fn) return;
+              for (uint32_t o = 0; o < 0x200; o += 8) {
+                  uint64_t p = r<uint64_t>(fn + o);
+                  if (p > gTextStart && p < gTextEnd) { G_SetFuncOff((int32_t)o); break; }
+              }
+              if (G_OffFunc() < 0) return;
+              G_SetTraceOffs(sdk_prop_offset(fn, "Start"), sdk_prop_offset(fn, "End"));
+              if (!G_TraceReady()) return;
+              g_OrigTrace = (ExecFn)r<uint64_t>(fn + G_OffFunc());
+              w<uint64_t>(fn + G_OffFunc(), (uint64_t)DetourTrace);
+          }
+
+          static void Feat_Tick(void) {
+              uint64_t list[64];
+              int n = 0;
+              if (g_Ready) CollectEnemies(list, &n);
+
+              FVector cam; FRotator cr; float fov = 0;
+              bool haveCam = G_Camera(&cam, &cr, &fov);
+
+              uint64_t best = 0;
+              float bestDelta = 1e9f;
+              g_EntCount = 0;
+
+              for (int i = 0; i < n; i++) {
+                  uint64_t pawn = list[i];
+                  FVector base = G_PawnLoc(pawn);
+                  if (!base.ok()) continue;
+
+                  if (g_Cfg.esp && g_EntCount < 64) {
+                      float sx, sy, bx, by;
+                      FVector top = base + FVector(0, 0, 88);
+                      FVector bot = base - FVector(0, 0, 88);
+                      if (G_WorldToScreen(top, &sx, &sy) && G_WorldToScreen(bot, &bx, &by)) {
+                          float hgt = fabsf(by - sy), wid = hgt * 0.45f;
+                          Ent *e = &g_Ents[g_EntCount++];
+                          e->x1 = sx - wid * 0.5f; e->y1 = sy;
+                          e->x2 = sx + wid * 0.5f; e->y2 = by;
+                          e->label[0] = 0;
+                          if (g_Cfg.name) {
+                              const char *nm = sdk_name(pawn);
+                              snprintf(e->label, sizeof(e->label), "%s", nm ? nm : "player");
+                          }
+                          if (g_Cfg.dist) {
+                              char d[16];
+                              snprintf(d, sizeof(d), " [%dm]", (int)G_Dist(pawn));
+                              strncat(e->label, d, sizeof(e->label) - strlen(e->label) - 1);
+                          }
+                      }
                   }
-                  [Overlay boot];
-              });
+
+                  if (haveCam) {
+                      FVector aim = G_AimPoint(pawn);
+                      FVector d = aim - cam;
+                      if (d.len() > 1) {
+                          float tP = atan2f(d.z, sqrtf(d.x * d.x + d.y * d.y)) * 180.0f / (float)M_PI;
+                          float tY = atan2f(d.y, d.x) * 180.0f / (float)M_PI;
+                          float dp = fabsf(tP - cr.pitch);
+                          float dy = fabsf(tY - cr.yaw); if (dy > 180) dy = 360 - dy;
+                          float delta = sqrtf(dp * dp + dy * dy);
+                          if (delta < g_Cfg.fov && delta < bestDelta) { bestDelta = delta; best = pawn; }
+                      }
+                  }
+              }
+              g_Target = best;
+              if (g_EspView) [g_EspView setNeedsDisplay];
+
+              if (g_Cfg.aim && best && haveCam && G_OffControlRot() >= 0) {
+                  FVector aim = G_AimPoint(best);
+                  FVector d = aim - cam;
+                  float tP = atan2f(d.z, sqrtf(d.x * d.x + d.y * d.y)) * 180.0f / (float)M_PI;
+                  float tY = atan2f(d.y, d.x) * 180.0f / (float)M_PI;
+                  float f = fmaxf(1.0f, g_Cfg.smooth);
+                  uint64_t base = G_PC() + G_OffControlRot();
+                  float cp = r<float>(base), cy = r<float>(base + 4);
+                  float dy = tY - cy;
+                  if (dy > 180) dy -= 360;
+                  if (dy < -180) dy += 360;
+                  w<float>(base, cp + (tP - cp) / f);
+                  w<float>(base + 4, cy + dy / f);
+                  w<float>(base + 8, 0.0f);
+              }
+          }
+
+          @interface PassView : UIView @end
+          @implementation PassView
+          - (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
+              UIView *v = [super hitTest:p withEvent:e];
+              return v == self ? nil : v;
           }
           @end
 
-          __attribute__((constructor))
-          static void fn_init() {
-              NSLog(@"[FnMenu] dylib loaded, booting overlay");
-              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                  ParseImage();
-                  [Overlay boot];
+          @interface EzMenu : NSObject
+          @end
+
+          static UIWindow *g_Win;
+          static UIView *g_Panel;
+          static UILabel *g_StatusLabel;
+          static CADisplayLink *g_Link;
+
+          @implementation EzMenu
+
+          + (void)start {
+              static bool once = false;
+              if (once) return;
+              once = true;
+
+              dispatch_async(dispatch_get_global_queue(0, 0), ^{ game_resolve(); });
+
+              UIWindowScene *scene = nil;
+              for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
+                  if ([s isKindOfClass:UIWindowScene.class]) { scene = (UIWindowScene *)s; break; }
+
+              g_Win = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+              if (scene) g_Win.windowScene = scene;
+              g_Win.windowLevel = 1000000;
+              g_Win.backgroundColor = UIColor.clearColor;
+
+              PassView *root = [[PassView alloc] initWithFrame:g_Win.bounds];
+              root.backgroundColor = UIColor.clearColor;
+              g_Win.rootViewController = [UIViewController new];
+              g_Win.rootViewController.view = root;
+              g_Win.hidden = NO;
+
+              EspLayer *esp = [[EspLayer alloc] initWithFrame:g_Win.bounds];
+              [root addSubview:esp];
+              g_EspView = esp;
+
+              UIButton *fab = [UIButton buttonWithType:UIButtonTypeCustom];
+              fab.frame = CGRectMake(20, 120, 48, 48);
+              fab.backgroundColor = [UIColor colorWithRed:0 green:0.45 blue:1 alpha:0.85];
+              fab.layer.cornerRadius = 24;
+              [fab setTitle:@"EZ" forState:UIControlStateNormal];
+              fab.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+              [fab addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
+              [fab addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+              [root addSubview:fab];
+
+              g_Panel = [[UIView alloc] initWithFrame:CGRectMake(20, 180, 262, 430)];
+              g_Panel.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.93];
+              g_Panel.layer.cornerRadius = 12;
+              g_Panel.hidden = YES;
+              [root addSubview:g_Panel];
+
+              UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, 238, 22)];
+              t.text = @"EZFN 12.61.0";
+              t.textColor = UIColor.whiteColor;
+              t.font = [UIFont boldSystemFontOfSize:15];
+              [g_Panel addSubview:t];
+
+              g_StatusLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 30, 238, 16)];
+              g_StatusLabel.text = @"resolving...";
+              g_StatusLabel.textColor = UIColor.systemYellowColor;
+              g_StatusLabel.font = [UIFont systemFontOfSize:10];
+              [g_Panel addSubview:g_StatusLabel];
+
+              CGFloat y = 52;
+              [self row:@"ESP" tag:0 bind:&g_Cfg.esp y:&y];
+              [self row:@"Box" tag:1 bind:&g_Cfg.box y:&y];
+              [self row:@"Nick" tag:2 bind:&g_Cfg.name y:&y];
+              [self row:@"Dystans" tag:3 bind:&g_Cfg.dist y:&y];
+              [self row:@"Aimbot" tag:4 bind:&g_Cfg.aim y:&y];
+              [self row:@"Magic Bullet" tag:5 bind:&g_Cfg.magic y:&y];
+
+              UISegmentedControl *hb = [[UISegmentedControl alloc] initWithItems:@[@"Glowa", @"Klatka", @"Biodro"]];
+              hb.frame = CGRectMake(12, y, 238, 30);
+              hb.selectedSegmentIndex = 0;
+              [hb addTarget:self action:@selector(hitbox:) forControlEvents:UIControlEventValueChanged];
+              [g_Panel addSubview:hb];
+              y += 38;
+
+              [self slider:@"FOV" min:10 max:180 tag:0 bind:&g_Cfg.fov y:&y];
+              [self slider:@"Smooth" min:1 max:20 tag:1 bind:&g_Cfg.smooth y:&y];
+
+              UIButton *re = [UIButton buttonWithType:UIButtonTypeSystem];
+              re.frame = CGRectMake(12, y + 4, 238, 30);
+              [re setTitle:@"Przelicz offsety" forState:UIControlStateNormal];
+              [re addTarget:self action:@selector(reload) forControlEvents:UIControlEventTouchUpInside];
+              [g_Panel addSubview:re];
+
+              g_Link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
+              g_Link.preferredFramesPerSecond = 30;
+              [g_Link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                             dispatch_get_main_queue(), ^{
+                  if (g_Ready) InstallHooks();
+                  g_StatusLabel.text = @(g_Status);
               });
           }
-          XXCODE
-          perl -pi -e 's/^ {10}//' Tweak.mm
 
-      - name: Build
-        run: |
-          make
-          find .theos -name 'FnMenu.dylib' -type f -exec cp {} ./FnMenu.dylib \;
-          file FnMenu.dylib
-          lipo -info FnMenu.dylib
+          + (void)row:(NSString *)tt tag:(NSInteger)tg bind:(bool *)b y:(CGFloat *)y {
+              UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(12, *y, 190, 28)];
+              l.text = tt;
+              l.textColor = UIColor.whiteColor;
+              l.font = [UIFont systemFontOfSize:13];
+              [g_Panel addSubview:l];
+              UISwitch *s = [[UISwitch alloc] initWithFrame:CGRectMake(196, *y - 2, 51, 31)];
+              s.on = *b;
+              s.tag = tg;
+              [s addTarget:self action:@selector(sw:) forControlEvents:UIControlEventValueChanged];
+              [g_Panel addSubview:s];
+              *y += 34;
+          }
 
+          + (void)slider:(NSString *)tt min:(float)mn max:(float)mx tag:(NSInteger)tg bind:(float *)b y:(CGFloat *)y {
+              UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(12, *y, 238, 16)];
+              l.text = [NSString stringWithFormat:@"%@: %.0f", tt, *b];
+              l.textColor = UIColor.whiteColor;
+              l.font = [UIFont systemFontOfSize:12];
+              [g_Panel addSubview:l];
+              UISlider *s = [[UISlider alloc] initWithFrame:CGRectMake(12, *y + 16, 238, 28)];
+              s.minimumValue = mn; s.maximumValue = mx; s.value = *b; s.tag = 100 + tg;
+              [s addTarget:self action:@selector(sl:) forControlEvents:UIControlEventValueChanged];
+              [g_Panel addSubview:s];
+              *y += 48;
+          }
+
+          + (void)sw:(UISwitch *)s {
+              switch (s.tag) {
+                  case 0: g_Cfg.esp = s.isOn; break;
+                  case 1: g_Cfg.box = s.isOn; break;
+                  case 2: g_Cfg.name = s.isOn; break;
+                  case 3: g_Cfg.dist = s.isOn; break;
+                  case 4: g_Cfg.aim = s.isOn; break;
+                  case 5: g_Cfg.magic = s.isOn; if (s.isOn) InstallHooks(); break;
+              }
+          }
+          + (void)sl:(UISlider *)s {
+              if (s.tag == 100) g_Cfg.fov = s.value; else g_Cfg.smooth = s.value;
+          }
+          + (void)hitbox:(UISegmentedControl *)s { g_Cfg.hitbox = (int)s.selectedSegmentIndex; }
+          + (void)reload { g_Ready = false; dispatch_async(dispatch_get_global_queue(0, 0), ^{ game_resolve(); }); }
+          + (void)toggle { g_Panel.hidden = !g_Panel.hidden; }
+          + (void)drag:(UIPanGestureRecognizer *)g {
+              UIView *v = g.view;
+              CGPoint t = [g translationInView:v.superview];
+              v.center = CGPointMake(v.center.x + t.x, v.center.y + t.y);
+              [g setTranslation:CGPointZero inView:v.superview];
+          }
+          + (void)tick {
+              g_StatusLabel.text = @(g_Status);
+              if (g_Ready) Feat_Tick();
+          }
+
+          @end
+
+          __attribute__((constructor)) static void ez_init(void) {
+              @autoreleasepool {
+                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
+                                 dispatch_get_main_queue(), ^{ [EzMenu start]; });
+              }
+          }
+          SRC
+          xcrun --sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=14.0 -std=c++17 -fobjc-arc -O2 -w -dynamiclib -install_name @executable_path/EzMenu.dylib -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics -undefined dynamic_lookup -o EzMenu.dylib EzMenu.mm
       - uses: actions/upload-artifact@v4
         with:
-          name: FnMenu
-          path: FnMenu.dylib
+          name: EzMenu
+          path: EzMenu.dylib
