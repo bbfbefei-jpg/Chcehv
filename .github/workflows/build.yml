@@ -12,25 +12,7 @@ jobs:
 
       - name: Generate project
         run: |
-          cat > Makefile <<'EOF'
-          ARCHS = arm64
-          TARGET = iphone:clang:latest:15.0
-          include $(THEOS)/makefiles/common.mk
-          TWEAK_NAME = FnMenu
-          FnMenu_FILES = Tweak.mm
-          FnMenu_FRAMEWORKS = UIKit QuartzCore CoreGraphics
-          TWEAK_NAME = FnMenu
-          FnMenu_FILES = Tweak.mm
-          FnMenu_FRAMEWORKS = UIKit QuartzCore CoreGraphics
-          FnMenu_CFLAGS = -fobjc-arc
-          include $(THEOS_MAKE_PATH)/tweak.mk
-
-          include $(THEOS_MAKE_PATH)/tweak.mk
-          EOF
-          cat > FnMenu.plist <<'EOF'
-          { Filter = { Bundles = ( "com.epicgames.FortniteGame" ); }; }
-          EOF
-
+          printf 'ARCHS = arm64\nTARGET = iphone:clang:latest:15.0\nFnMenu_FILES = Tweak.mm\nFnMenu_CFLAGS = -fobjc-arc -std=c++17 -O2\nFnMenu_FRAMEWORKS = UIKit Foundation QuartzCore CoreGraphics\nFnMenu_LDFLAGS = -install_name @rpath/FnMenu.dylib -undefined dynamic_lookup\nFnMenu_INSTALL_PATH = /usr/lib\ninclude $(THEOS)/makefiles/common.mk\ninclude $(THEOS_MAKE_PATH)/library.mk\n' > Makefile
           cat > Tweak.mm <<'XXCODE'
           #import <UIKit/UIKit.h>
           #import <QuartzCore/QuartzCore.h>
@@ -468,16 +450,18 @@ jobs:
           }
 
           @interface EspView : UIView @end
+
           @interface MenuWin : UIWindow
           @property (nonatomic) BOOL open;
-          @property (nonatomic, weak) UIView* tog;
-          @property (nonatomic, weak) UIView* panel;
-          + (void)start;
+          @property (nonatomic, strong) UIButton* tog;
+          @property (nonatomic, strong) UIView* panel;
+          @property (nonatomic, strong) UILabel* dbg;
+          + (void)boot;
+          - (void)start;
           @end
 
           static MenuWin* g_win;
           static EspView* g_esp;
-          static UILabel* g_dbg;
 
           @implementation EspView
           - (instancetype)initWithFrame:(CGRect)f {
@@ -519,15 +503,6 @@ jobs:
           }
           @end
 
-          @implementation MenuWin
-          - (UIView*)hitTest:(CGPoint)p withEvent:(UIEvent*)e {
-              if (self.hidden) return nil;
-              if (self.tog && CGRectContainsPoint(self.tog.frame, p)) return self.tog;
-              if (!self.open) return nil;
-              if (self.panel && CGRectContainsPoint(self.panel.frame, p)) return [super hitTest:p withEvent:e];
-              return nil;
-          }
-
           static UIButton* Row(NSString* t, bool* v) {
               UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
               b.frame = CGRectMake(12, 0, 250, 32);
@@ -555,32 +530,63 @@ jobs:
               return s;
           }
 
-          + (void)start {
+          @implementation MenuWin
+          - (UIView*)hitTest:(CGPoint)p withEvent:(UIEvent*)e {
+              if (self.hidden) return nil;
+              if (self.tog && self.tog.window == self && CGRectContainsPoint(self.tog.frame, p)) return self.tog;
+              if (!self.open) return nil;
+              if (self.panel && self.panel.window == self && CGRectContainsPoint(self.panel.frame, p))
+                  return [super hitTest:p withEvent:e];
+              return nil;
+          }
+
+          + (void)boot {
+              if (g_win) return;
+              g_win = [MenuWin new];
+              [g_win start];
+          }
+
+          - (void)start {
               UIWindowScene* sc = nil;
-              for (UIScene* s in UIApplication.sharedApplication.connectedScenes)
-                  if ([s isKindOfClass:UIWindowScene.class]) { sc = (UIWindowScene*)s; break; }
+              for (UIScene* s in UIApplication.sharedApplication.connectedScenes) {
+                  if (![s isKindOfClass:UIWindowScene.class]) continue;
+                  if (s.activationState == UISceneActivationStateUnattached) continue;
+                  sc = (UIWindowScene*)s;
+                  break;
+              }
               if (!sc) {
-                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [MenuWin start]; });
-                  return;
+                  for (UIWindow* w in UIApplication.sharedApplication.windows) {
+                      if (w.windowScene) { sc = w.windowScene; break; }
+                  }
+              }
+              if (sc) {
+                  self.windowScene = sc;
+              } else {
+                  self.frame = UIScreen.mainScreen.bounds;
               }
 
-              g_win = [[MenuWin alloc] initWithWindowScene:sc];
-              g_win.windowLevel = UIWindowLevelAlert + 100;
-              g_win.backgroundColor = UIColor.clearColor;
+              self.windowLevel = 1000001;
+              self.backgroundColor = UIColor.clearColor;
+              self.opaque = NO;
               UIViewController* vc = [UIViewController new];
               vc.view.backgroundColor = UIColor.clearColor;
-              g_win.rootViewController = vc;
-              [g_win makeKeyAndVisible];
-              g_win.hidden = NO;
+              self.rootViewController = vc;
+              self.hidden = NO;
 
-              g_esp = [[EspView alloc] initWithFrame:g_win.bounds];
+              CGRect b = self.bounds;
+              if (CGRectIsEmpty(b)) b = UIScreen.mainScreen.bounds;
+
+              g_esp = [[EspView alloc] initWithFrame:b];
               g_esp.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
               [vc.view addSubview:g_esp];
 
-              UIButton* t = [UIButton buttonWithType:UIButtonTypeSystem];
-              t.frame = CGRectMake(8, 130, 44, 44);
-              t.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
-              t.layer.cornerRadius = 22;
+              UIButton* t = [UIButton buttonWithType:UIButtonTypeCustom];
+              t.frame = CGRectMake(8, 130, 54, 54);
+              t.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
+              t.layer.cornerRadius = 27;
+              t.layer.borderWidth = 1.5;
+              t.layer.borderColor = UIColor.systemGreenColor.CGColor;
+              t.titleLabel.font = [UIFont boldSystemFontOfSize:16];
               [t setTitle:@"FN" forState:UIControlStateNormal];
               [t setTitleColor:UIColor.systemGreenColor forState:UIControlStateNormal];
               [t addAction:[UIAction actionWithHandler:^(UIAction* a) {
@@ -588,14 +594,14 @@ jobs:
                   g_win.panel.hidden = !g_win.open;
               }] forControlEvents:UIControlEventTouchUpInside];
               [vc.view addSubview:t];
-              g_win.tog = t;
+              self.tog = t;
 
-              UIView* p = [[UIView alloc] initWithFrame:CGRectMake(g_win.bounds.size.width - 280, 80, 274, 480)];
-              p.backgroundColor = [UIColor colorWithWhite:0 alpha:0.75];
+              UIView* p = [[UIView alloc] initWithFrame:CGRectMake(b.size.width - 280, 80, 274, 480)];
+              p.backgroundColor = [UIColor colorWithWhite:0 alpha:0.78];
               p.layer.cornerRadius = 14;
               p.hidden = YES;
               [vc.view addSubview:p];
-              g_win.panel = p;
+              self.panel = p;
 
               UILabel* hd = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, 250, 20)];
               hd.text = @"FnMenu 12.61";
@@ -609,9 +615,9 @@ jobs:
               const char* titles[] = { "ESP", "Hitbox", "Dystans", "Aimbot", "Magic bullet" };
               bool* vals[] = { &g.esp, &g.hb, &g.dist, &g.aim, &g.magic };
               for (int i = 0; i < 5; i++) {
-                  UIButton* b = Row([NSString stringWithUTF8String:titles[i]], vals[i]);
-                  b.frame = CGRectMake(12, y, 250, 32);
-                  [p addSubview:b];
+                  UIButton* rb = Row([NSString stringWithUTF8String:titles[i]], vals[i]);
+                  rb.frame = CGRectMake(12, y, 250, 32);
+                  [p addSubview:rb];
                   y += 34;
               }
               float fv = (float)g.fov;
@@ -619,40 +625,57 @@ jobs:
               [fs addAction:[UIAction actionWithHandler:^(UIAction* a) { g.fov = (int)((UISlider*)a.sender).value; }] forControlEvents:UIControlEventValueChanged];
               Slider(@"Smoothing", 1, 15, &g.smooth, &y, p);
 
-              g_dbg = [[UILabel alloc] initWithFrame:CGRectMake(12, y + 4, 250, 52)];
-              g_dbg.numberOfLines = 4;
-              g_dbg.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
-              g_dbg.textColor = UIColor.systemTealColor;
-              [p addSubview:g_dbg];
+              UILabel* d = [[UILabel alloc] initWithFrame:CGRectMake(12, y + 4, 250, 52)];
+              d.numberOfLines = 4;
+              d.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
+              d.textColor = UIColor.systemTealColor;
+              [p addSubview:d];
+              self.dbg = d;
 
               CADisplayLink* dl = [CADisplayLink displayLinkWithTarget:self selector:@selector(loop:)];
               [dl addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
           }
 
           - (void)drag:(UIPanGestureRecognizer*)gp {
-              CGPoint d = [gp translationInView:g_win];
-              CGRect f = g_win.panel.frame;
+              CGPoint d = [gp translationInView:self];
+              CGRect f = self.panel.frame;
               f.origin.x += d.x;
               f.origin.y += d.y;
-              g_win.panel.frame = f;
-              [gp setTranslation:CGPointZero inView:g_win];
+              self.panel.frame = f;
+              [gp setTranslation:CGPointZero inView:self];
           }
 
           - (void)loop:(CADisplayLink*)l {
-              g_sw = (int)g_win.bounds.size.width;
-              g_sh = (int)g_win.bounds.size.height;
+              if (self.hidden) self.hidden = NO;
+              if (!self.tog.window) [self.rootViewController.view addSubview:self.tog];
+              if (!self.panel.window) [self.rootViewController.view addSubview:self.panel];
+
+              g_sw = (int)self.bounds.size.width;
+              g_sh = (int)self.bounds.size.height;
               Tick();
               [g_esp setNeedsDisplay];
-              g_dbg.text = [NSString stringWithFormat:@"names %p world %p\nlvl %p pc %p\nactors %d gracze %d",
-                            (void*)g_names, (void*)World(), (void*)r.level, (void*)LocalPC(), ActorCount(), g_plN];
+              self.dbg.text = [NSString stringWithFormat:@"names %p world %p\nlvl %p pc %p\nactors %d gracze %d",
+                               (void*)g_names, (void*)World(), (void*)r.level, (void*)LocalPC(), ActorCount(), g_plN];
           }
           @end
 
+          static void bootLater(int tries) {
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                  if (g_win) return;
+                  if (UIApplication.sharedApplication.connectedScenes.count > 0 || tries > 4) {
+                      [MenuWin boot];
+                  } else {
+                      bootLater(tries + 1);
+                  }
+              });
+          }
+
           __attribute__((constructor))
           static void fn_init() {
-              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+              NSLog(@"[FnMenu] dylib loaded");
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                   ParseImage();
-                  [MenuWin start];
+                  bootLater(0);
               });
           }
           XXCODE
@@ -668,4 +691,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: FnMenu
-          path: FnMenu.dylib
+          path: FnMenu.dylibo
