@@ -70,7 +70,6 @@ jobs:
           static uint8_t gSegKind[MAXSEG];
           static int gSegCount = 0;
           static int g_HeapCount = 0;
-          static int g_ImgCount2 = 0;
           static int gImgCount = 0;
           static int gEngineImgs = 0;
           static uint64_t gScanned = 0;
@@ -118,8 +117,6 @@ jobs:
                   g_HeapCount++;
                   if (!g_HeapMin || s < g_HeapMin) g_HeapMin = s;
                   if (e > g_HeapMax) g_HeapMax = e;
-              } else {
-                  g_ImgCount2++;
               }
               return true;
           }
@@ -303,7 +300,6 @@ jobs:
 
           static bool InHeap(uint64_t v) { return v >= g_HeapMin && v < g_HeapMax; }
 
-          /* ---------- 1) szukanie tablicy Blocks po ciagach wskaznikow w danych obrazu ---------- */
           static bool NamesByRuns(time_t deadline) {
               const size_t CH = 2 << 20;
               uint8_t *buf = (uint8_t *)malloc(CH + 64);
@@ -311,7 +307,6 @@ jobs:
               uint64_t runs[1024];
               int runN = 0;
               int streak = 0;
-              int lastSeg = -1;
 
               for (int i = 0; i < gSegCount && runN < 1024; i++) {
                   if (gSegKind[i] != SK_IMAGE) continue;
@@ -323,16 +318,13 @@ jobs:
                       size_t lim = len & ~(size_t)7;
                       for (size_t o = 0; o + 8 <= lim; o += 8) {
                           uint64_t v = *(uint64_t *)(buf + o);
-                          bool good = (v & 1) == 0 && InHeap(v);
-                          if (good) {
-                              if (streak == 0 && lastSeg != i) { }
+                          if ((v & 1) == 0 && InHeap(v)) {
                               streak++;
                               if (streak == 8 && runN < 1024) runs[runN++] = a + o - 7 * 8;
                           } else {
                               streak = 0;
                           }
                       }
-                      lastSeg = i;
                   }
               }
               if (!runN) { free(buf); return false; }
@@ -342,8 +334,8 @@ jobs:
                       uint64_t slot = runs[i] + (uint64_t)k * 8;
                       uint64_t target = r<uint64_t>(slot);
                       if (!InHeap(target)) continue;
-                      uint8_t t[8];
-                      if (!mem_read(target, t, 8)) continue;
+                      uint8_t t[10];
+                      if (!mem_read(target, t, 10)) continue;
                       if (memcmp(t, AP_NONE, 7) && memcmp(t, AP_NONEW, 9)) continue;
                       if (TrySlot(slot)) { free(buf); return true; }
                   }
@@ -352,7 +344,6 @@ jobs:
               return false;
           }
 
-          /* ---------- 2) awaryjny skan heapu ---------- */
           static uint64_t g_Anch[96];
           static int g_AnchorStrong = 0, g_AnchorWeak = 0;
 
@@ -474,12 +465,9 @@ jobs:
               return ok;
           }
 
-          static bool ChunkOk(uint64_t chunks, int32_t chunk) {
-              if (chunk < 0) return false;
-              uint64_t c = r<uint64_t>(chunks + chunk * 8);
-              if (c < 0x10000) return false;
-              uint64_t obj = r<uint64_t>(c);
-              if (obj < 0x10000) return false;
+          /* ---------- obiekty ---------- */
+          static bool ObjLooksOk(uint64_t obj) {
+              if (obj < 0x10000 || (obj & 7)) return false;
               uint64_t cls = r<uint64_t>(obj + 0x10);
               if (cls < 0x10000) return false;
               const char *cn = NameEntry(r<int32_t>(cls + 0x18));
@@ -488,13 +476,23 @@ jobs:
               return on && on[0] >= 32 && on[0] <= 126;
           }
 
+          static bool ChunkOkAny(uint64_t chunks, int32_t chunk) {
+              if (chunk < 0) return false;
+              uint64_t c = r<uint64_t>(chunks + (uint64_t)chunk * 8);
+              if (c < 0x10000 || (c & 7)) return false;
+              for (int k = 0; k < 4; k++)
+                  if (ObjLooksOk(r<uint64_t>(c + (uint64_t)k * 0x10))) return true;
+              return false;
+          }
+
           static bool TryObjects(uint64_t chunks, int32_t nume, int32_t maxc) {
               if (chunks < 0x10000 || (chunks & 7)) return false;
-              if (nume < 0x1000 || nume > 0x4000000) return false;
-              if (maxc < 1 || maxc > 0x800) return false;
+              if (nume < 0x100 || nume > 0x8000000) return false;
+              if (maxc < 1 || maxc > 0x4000) return false;
               if ((int64_t)maxc * 0x10000 < (int64_t)nume) return false;
-              if (!ChunkOk(chunks, 0)) return false;
-              if (maxc > 1 && !ChunkOk(chunks, maxc - 1)) return false;
+              if (!ChunkOkAny(chunks, 0)) return false;
+              int32_t lastUsed = (nume - 1) >> 16;
+              if (lastUsed > 0 && !ChunkOkAny(chunks, lastUsed)) return false;
               gChunks = (void **)chunks;
               gNum = nume;
               return true;
@@ -519,30 +517,31 @@ jobs:
               return false;
           }
 
-          static bool FindObjects(void) {
+          static int g_ObjTries = 0;
+
+          static bool FindObjectsGlobal(time_t deadline) {
               const size_t CH = 2 << 20;
               uint8_t *buf = (uint8_t *)malloc(CH + 64);
               if (!buf) return false;
-              time_t t0 = time(NULL);
               for (int pass = 0; pass < 2; pass++) {
                   for (int i = 0; i < gSegCount; i++) {
                       if (pass == 0 && gSegKind[i] != SK_IMAGE) continue;
                       for (uint64_t a = gSegs[i].s; a + 0x40 < gSegs[i].e; a += CH) {
-                          if (time(NULL) - t0 > 300) { free(buf); return false; }
+                          if (time(NULL) > deadline) { free(buf); return false; }
                           size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
                           if (len < 0x20) break;
                           read_soft(a, buf, len);
                           for (size_t o = 0; o + 0x20 < len; o += 8) {
                               uint64_t chunks = *(uint64_t *)(buf + o);
                               if (chunks < 0x10000 || (chunks & 7)) continue;
+                              g_ObjTries++;
                               int32_t maxe = *(int32_t *)(buf + o + 8);
                               int32_t nume = *(int32_t *)(buf + o + 0xC);
                               int32_t maxc = *(int32_t *)(buf + o + 0x10);
-                              if (maxe < 0x1000 || nume < 0x1000 || nume > maxe) continue;
-                              if (maxc < 1 || maxc > 0x800) continue;
+                              if (maxe < 0x100 || nume < 0x100) continue;
+                              if (maxc < 1 || maxc > 0x4000) continue;
                               if ((int64_t)maxc * 0x10000 < (int64_t)nume) continue;
-                              if (!ChunkOk(chunks, 0)) continue;
-                              if (!ChunkOk(chunks, maxc - 1)) continue;
+                              if (!ChunkOkAny(chunks, 0)) continue;
                               gChunks = (void **)chunks;
                               gNum = nume;
                               free(buf);
@@ -555,16 +554,48 @@ jobs:
               return false;
           }
 
+          static bool FindObjectsChunks(time_t deadline) {
+              const size_t PG = 0x1000;
+              uint8_t *buf = (uint8_t *)malloc(PG + 64);
+              if (!buf) return false;
+              for (int i = 0; i < gSegCount; i++) {
+                  if (gSegKind[i] != SK_HEAP) continue;
+                  for (uint64_t a = gSegs[i].s; a + PG + 0x20 < gSegs[i].e; a += PG) {
+                      if (time(NULL) > deadline) { free(buf); return false; }
+                      if (!mem_read(a, buf, PG)) continue;
+                      for (size_t o = 0; o + 16 <= PG; o += 8) {
+                          uint64_t q0 = *(uint64_t *)(buf + o);
+                          if (q0 & 0xFFF) continue;
+                          if (!InHeap(q0)) continue;
+                          uint64_t slot = a + o;
+                          if (!ChunkOkAny(slot, 0)) continue;
+                          if (!ChunkOkAny(slot, 1)) continue;
+                          int32_t n = 0;
+                          for (int c = 0; c < 0x4000; c++) {
+                              if (!ChunkOkAny(slot, c)) break;
+                              n = c + 1;
+                          }
+                          if (n < 2) continue;
+                          gChunks = (void **)slot;
+                          gNum = n * 0x10000;
+                          free(buf);
+                          return true;
+                      }
+                  }
+              }
+              free(buf);
+              return false;
+          }
+
+          static bool FindObjects(void) {
+              time_t t0 = time(NULL);
+              if (FindObjectsGlobal(t0 + 320)) return true;
+              return FindObjectsChunks(t0 + 520);
+          }
+
           static bool sdk_init(void) {
               if (gChunks && gNames) return true;
               g_ReadFails = 0;
-              strcpy(g_Status, "objects");
-              if (!gChunks && !ObjectsFromSym() && !FindObjects()) {
-                  char b[64];
-                  snprintf(b, sizeof(b), "obj fail r%d n%d", g_ReadFails, gNum);
-                  strcpy(g_Status, b);
-                  return false;
-              }
               if (!gNames) {
                   if (!FindNames()) {
                       char b[96];
@@ -573,6 +604,13 @@ jobs:
                       strcpy(g_Status, b);
                       return false;
                   }
+              }
+              strcpy(g_Status, "objects");
+              if (!gChunks && !ObjectsFromSym() && !FindObjects()) {
+                  char b[64];
+                  snprintf(b, sizeof(b), "obj fail r%d t%d n%d", g_ReadFails, g_ObjTries, gNum);
+                  strcpy(g_Status, b);
+                  return false;
               }
               return true;
           }
