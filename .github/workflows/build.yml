@@ -276,6 +276,9 @@ jobs:
           static int g_Hdr = 2;
           static char gNameBuf[256];
 
+          static void **gChunks = nullptr;
+          static int32_t gNum = 0;
+
           static const char *NameEntry(int32_t idx) {
               if (!gNames || idx < 0) return nullptr;
               int32_t block = idx >> g_BlockShift;
@@ -560,7 +563,6 @@ jobs:
               if (NamesByRuns(SK_IMAGE, 8, t0 + 600)) return true;
 
               if (g_AnchorStrong) {
-                  hAnchorRebuild:
                   hBuild(g_AnchorStrong);
                   if (ScanSlots(-1, t0 + 680)) return true;
               }
