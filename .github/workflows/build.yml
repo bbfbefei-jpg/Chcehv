@@ -25,6 +25,8 @@ jobs:
           #include <stdio.h>
           #include <stdlib.h>
           #include <string.h>
+          #include <ctype.h>
+          #include <dlfcn.h>
           #include <math.h>
           #include <time.h>
 
@@ -67,6 +69,7 @@ jobs:
           static Seg gSegs[MAXSEG];
           static int gSegCount = 0;
           static int gImgCount = 0;
+          static int gEngineImgs = 0;
           static uint64_t gTopData = 0;
           static uint64_t gScanned = 0;
 
@@ -83,12 +86,53 @@ jobs:
           template <typename T> static inline T r(uint64_t a) { T v{}; mem_read(a, &v, sizeof(T)); return v; }
           template <typename T> static inline bool w(uint64_t a, T v) { return mem_write(a, &v, sizeof(T)); }
 
+          static void *sym(const char *n) {
+              static void *h = nullptr;
+              if (!h) h = dlopen(NULL, RTLD_LAZY);
+              return h ? dlsym(h, n) : nullptr;
+          }
+
+          static bool name_matches(const char *nm) {
+              if (!nm) return false;
+              char low[256];
+              size_t n = strlen(nm);
+              if (n > 255) n = 255;
+              for (size_t i = 0; i < n; i++) low[i] = (char)tolower((unsigned char)nm[i]);
+              low[n] = 0;
+              return strstr(low, "ue4") || strstr(low, "fortnite") ||
+                     strstr(low, "unreal") || strstr(low, "shipping");
+          }
+
           static void sort_range(int a, int b) {
               for (int i = a + 1; i < b; i++) {
                   Seg k = gSegs[i];
                   int j = i - 1;
                   while (j >= a && (gSegs[j].e - gSegs[j].s) < (k.e - k.s)) { gSegs[j + 1] = gSegs[j]; j--; }
                   gSegs[j + 1] = k;
+              }
+          }
+
+          static void take_image(uint32_t i, uint64_t *tS, uint64_t *tE) {
+              const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(i);
+              intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+              if (!hdr || hdr->magic != MH_MAGIC_64) return;
+              uint64_t cmd = (uint64_t)(hdr + 1);
+              for (uint32_t k = 0; k < hdr->ncmds; k++) {
+                  struct load_command *lc = (struct load_command *)cmd;
+                  if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize) {
+                      struct segment_command_64 *sc = (struct segment_command_64 *)lc;
+                      if (!sc->vmsize) { cmd += lc->cmdsize; continue; }
+                      if (!strcmp(sc->segname, "__TEXT")) {
+                          if (!*tS) { *tS = sc->vmaddr + slide; *tE = *tS + sc->vmsize; }
+                      } else if (!strncmp(sc->segname, "__DATA", 6) &&
+                                 (sc->initprot & VM_PROT_READ) && sc->vmsize >= 0x10000 &&
+                                 gSegCount < MAXSEG - 1) {
+                          gSegs[gSegCount].s = sc->vmaddr + slide;
+                          gSegs[gSegCount].e = gSegs[gSegCount].s + sc->vmsize;
+                          gSegCount++;
+                      }
+                  }
+                  cmd += lc->cmdsize;
               }
           }
 
@@ -111,60 +155,46 @@ jobs:
               gTask = mach_task_self();
               uint32_t n = _dyld_image_count();
 
-              struct Best { uint32_t idx; uint64_t size; } best[MAXIMG] = {};
+              uint64_t bestT = 0, bestTE = 0;
               for (uint32_t i = 0; i < n; i++) {
-                  const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(i);
-                  if (!hdr || hdr->magic != MH_MAGIC_64) continue;
                   gImgCount++;
-                  uint64_t sz = img_data_size(hdr);
-                  if (!sz) continue;
-                  for (int b = 0; b < MAXIMG; b++) {
-                      if (sz > best[b].size) {
-                          for (int m = MAXIMG - 1; m > b; m--) best[m] = best[m - 1];
-                          best[b].idx = i;
-                          best[b].size = sz;
-                          break;
-                      }
+                  if (i != 0 && !name_matches(_dyld_get_image_name(i))) continue;
+                  int before = gSegCount;
+                  take_image(i, &bestT, &bestTE);
+                  if (gSegCount > before) {
+                      sort_range(before, gSegCount);
+                      gEngineImgs++;
                   }
               }
 
-              uint64_t bestT = 0, bestTE = 0;
-              for (int b = 0; b < MAXIMG; b++) {
-                  if (!best[b].size) break;
-                  const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(best[b].idx);
-                  intptr_t slide = _dyld_get_image_vmaddr_slide(best[b].idx);
-                  if (!hdr || hdr->magic != MH_MAGIC_64) continue;
-                  uint64_t tS = 0, tE = 0;
-                  uint64_t cmd = (uint64_t)(hdr + 1);
-                  for (uint32_t k = 0; k < hdr->ncmds; k++) {
-                      struct load_command *lc = (struct load_command *)cmd;
-                      if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize) {
-                          struct segment_command_64 *sc = (struct segment_command_64 *)lc;
-                          if (!sc->vmsize) { cmd += lc->cmdsize; continue; }
-                          if (!strcmp(sc->segname, "__TEXT")) {
-                              tS = sc->vmaddr + slide;
-                              tE = tS + sc->vmsize;
-                          } else if (!strncmp(sc->segname, "__DATA", 6) &&
-                                     (sc->initprot & VM_PROT_READ) && sc->vmsize >= 0x10000 &&
-                                     gSegCount < MAXSEG - 1) {
-                              gSegs[gSegCount].s = sc->vmaddr + slide;
-                              gSegs[gSegCount].e = gSegs[gSegCount].s + sc->vmsize;
-                              gSegCount++;
+              if (!gSegCount) {
+                  struct Best { uint32_t idx; uint64_t size; } best[MAXIMG] = {};
+                  for (uint32_t i = 0; i < n; i++) {
+                      const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(i);
+                      if (!hdr || hdr->magic != MH_MAGIC_64) continue;
+                      uint64_t sz = img_data_size(hdr);
+                      if (!sz) continue;
+                      for (int b = 0; b < MAXIMG; b++) {
+                          if (sz > best[b].size) {
+                              for (int m = MAXIMG - 1; m > b; m--) best[m] = best[m - 1];
+                              best[b].idx = i;
+                              best[b].size = sz;
+                              break;
                           }
                       }
-                      cmd += lc->cmdsize;
                   }
-                  if (b == 0 && tS) { bestT = tS; bestTE = tE; }
+                  for (int b = 0; b < MAXIMG; b++) {
+                      if (!best[b].size) break;
+                      int before = gSegCount;
+                      take_image(best[b].idx, &bestT, &bestTE);
+                      if (gSegCount > before) sort_range(before, gSegCount);
+                  }
+                  if (best[0].size) gTopData = best[0].size;
               }
 
               if (!gSegCount || !bestT) return false;
-              sort_range(0, gSegCount);
-              gSegs[gSegCount].s = bestT;
-              gSegs[gSegCount].e = bestTE;
-              gSegCount++;
               gTextStart = bestT;
               gTextEnd = bestTE;
-              gTopData = best[0].size;
               g_MemInit = true;
               return true;
           }
@@ -239,6 +269,17 @@ jobs:
               return false;
           }
 
+          static bool NamesFromSym(void) {
+              uint64_t a = (uint64_t)sym("GNames");
+              if (!a) a = (uint64_t)sym("_GNames");
+              if (!a) return false;
+              uint64_t v = r<uint64_t>(a);
+              if (v < 0x10000) return false;
+              if (TryNames(v, 0x10, 16)) return true;
+              if (TryNames(v, 0x00, 14)) return true;
+              return false;
+          }
+
           static int FindAnchorsHeap(uint64_t *ents, uint8_t *buf, time_t deadline) {
               static const uint8_t pat[7] = { 0x08, 0x00, 'N', 'o', 'n', 'e', 0x00 };
               const size_t CH = STEP + OVER;
@@ -250,7 +291,7 @@ jobs:
                   vm_region_submap_info_data_64_t info;
                   mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
                   natural_t depth = 0;
-                  kern_return_t kr = vm_region_recurse_64(gTask, &a, &size, &depth, (vm_region_recurse_info_t) &info, &cnt);
+                  kern_return_t kr = vm_region_recurse_64(gTask, &a, &size, &depth, &info, &cnt);
                   if (kr != KERN_SUCCESS || !size) break;
                   bool rw = (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE);
                   bool inSeg = false;
@@ -363,17 +404,20 @@ jobs:
               if (!buf) return false;
               gScanned = 0;
               time_t t0 = time(NULL);
-              uint64_t ents[8];
 
+              strcpy(g_Status, "sym");
+              if (NamesFromSym()) { free(buf); return true; }
+
+              uint64_t ents[8];
               strcpy(g_Status, "names");
-              int ec = FindAnchorsHeap(ents, buf, t0 + 200);
+              int ec = FindAnchorsHeap(ents, buf, t0 + 120);
               bool ok = false;
               if (ec) {
                   strcpy(g_Status, "names2");
-                  ok = FindNamesPtrs(ents, ec, buf, t0 + 340);
+                  ok = FindNamesPtrs(ents, ec, buf, t0 + 200);
               }
-              if (!ok) { strcpy(g_Status, "names3"); ok = FindNamesPool(buf, t0 + 460); }
-              if (!ok) { strcpy(g_Status, "names4"); ok = FindNamesChunks(buf, t0 + 560); }
+              if (!ok) { strcpy(g_Status, "names3"); ok = FindNamesPool(buf, t0 + 300); }
+              if (!ok) { strcpy(g_Status, "names4"); ok = FindNamesChunks(buf, t0 + 380); }
               free(buf);
               return ok;
           }
@@ -389,6 +433,19 @@ jobs:
               if (!cn || cn[0] < 32 || cn[0] > 126) return false;
               const char *on = NameEntry(r<int32_t>(obj + 0x18));
               return on && on[0] >= 32 && on[0] <= 126;
+          }
+
+          static bool ObjectsFromSym(void) {
+              uint64_t a = (uint64_t)sym("GObjects");
+              if (!a) a = (uint64_t)sym("_GObjects");
+              if (!a) return false;
+              uint64_t chunks = r<uint64_t>(a);
+              int32_t nume = r<int32_t>(a + 0xC);
+              if (chunks < 0x10000 || nume < 0x1000) return false;
+              if (!ChunkOk(chunks, 0)) return false;
+              gChunks = (void **)chunks;
+              gNum = nume;
+              return true;
           }
 
           static bool FindObjects(void) {
@@ -429,16 +486,15 @@ jobs:
               if (!gNames) {
                   if (!FindNames()) {
                       char b[96];
-                      snprintf(b, sizeof(b), "names fail r%d s%d i%d t%llu b%llu",
-                               g_ReadFails, gSegCount, gImgCount,
-                               (unsigned long long)(gTopData / 0x100000),
+                      snprintf(b, sizeof(b), "names fail r%d s%d i%d e%d b%llu",
+                               g_ReadFails, gSegCount, gImgCount, gEngineImgs,
                                (unsigned long long)(gScanned / 0x100000));
                       strcpy(g_Status, b);
                       return false;
                   }
               }
               strcpy(g_Status, "objects");
-              if (!gChunks && !FindObjects()) {
+              if (!gChunks && !ObjectsFromSym() && !FindObjects()) {
                   char b[64];
                   snprintf(b, sizeof(b), "obj fail r%d n%d", g_ReadFails, gNum);
                   strcpy(g_Status, b);
@@ -875,7 +931,7 @@ jobs:
                           }
                           if (g_Cfg.dist) {
                               char d[16];
-                              snprintf(d, sizeof(d), " [%dm]", (int)dist);
+                              snprintf(d, sizeof(d), "[%dm]", (int)dist);
                               strncat(e->label, d, sizeof(e->label) - strlen(e->label) - 1);
                           }
                       }
