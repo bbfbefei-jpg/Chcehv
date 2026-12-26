@@ -18,6 +18,8 @@ jobs:
           #import <QuartzCore/QuartzCore.h>
           #import <CoreGraphics/CoreGraphics.h>
           #import <mach/mach.h>
+          #import <mach/mach_vm.h>
+          #import <mach/vm_region.h>
           #import <mach-o/dyld.h>
           #import <mach-o/loader.h>
           #include <stdint.h>
@@ -63,7 +65,7 @@ jobs:
 
           static bool mem_read(uint64_t addr, void *out, size_t len) {
               if (!addr || !out || !len) return false;
-              vm_size_t got = 0;
+              mach_vm_size_t got = 0;
               kern_return_t kr = mach_vm_read_overwrite(gTask, addr, len, (mach_vm_address_t)out, &got);
               return kr == KERN_SUCCESS && got == len;
           }
@@ -168,28 +170,43 @@ jobs:
               static const uint8_t pat[7] = { 0x08, 0x00, 'N', 'o', 'n', 'e', 0x00 };
               Seg regs[128];
               int rc = SegRegions(0, ~0ULL, regs, 128);
+              if (!rc) return false;
               const size_t CH = 0x80000;
               uint8_t *buf = (uint8_t *)malloc(CH);
+              uint64_t ents[8];
+              int ec = 0;
               time_t t0 = time(NULL);
-              for (int i = 0; i < rc; i++) {
+
+              for (int i = 0; i < rc && ec < 8; i++) {
                   for (uint64_t a = regs[i].s; a < regs[i].e; a += CH) {
-                      if (time(NULL) - t0 > 20) { free(buf); return false; }
+                      if (time(NULL) - t0 > 10) break;
                       size_t len = (size_t)((regs[i].e - a) < CH ? (regs[i].e - a) : CH);
                       if (len < 8) break;
                       if (!mem_read(a, buf, len)) continue;
-                      for (size_t o = 0; o + 7 <= len; o++) {
+                      for (size_t o = 0; o + 7 <= len && ec < 8; o++) {
                           if (memcmp(buf + o, pat, 7)) continue;
-                          uint64_t entry = a + o;
-                          for (int j = 0; j < rc; j++) {
-                              for (uint64_t q = regs[j].s; q + 8 <= regs[j].e; q += 8) {
-                                  if (r<uint64_t>(q) != entry) continue;
-                                  uint64_t pool = q - 0x10;
-                                  if (!PoolValid(pool, entry)) continue;
-                                  gNames = (uint8_t *)pool;
-                                  const char *n0 = NameEntry(0);
-                                  if (n0 && !strcmp(n0, "None")) { free(buf); return true; }
-                                  gNames = nullptr;
-                              }
+                          ents[ec++] = a + o;
+                      }
+                  }
+              }
+              if (!ec) { free(buf); return false; }
+
+              for (int i = 0; i < rc; i++) {
+                  for (uint64_t a = regs[i].s; a < regs[i].e; a += CH) {
+                      if (time(NULL) - t0 > 20) break;
+                      size_t len = (size_t)((regs[i].e - a) < CH ? (regs[i].e - a) : CH);
+                      if (len < 8) break;
+                      if (!mem_read(a, buf, len)) continue;
+                      for (size_t o = 0; o + 8 <= len; o += 8) {
+                          uint64_t v = *(uint64_t *)(buf + o);
+                          for (int k = 0; k < ec; k++) {
+                              if (v != ents[k]) continue;
+                              uint64_t pool = a + o - 0x10;
+                              if (!PoolValid(pool, ents[k])) continue;
+                              gNames = (uint8_t *)pool;
+                              const char *n0 = NameEntry(0);
+                              if (n0 && !strcmp(n0, "None")) { free(buf); return true; }
+                              gNames = nullptr;
                           }
                       }
                   }
@@ -203,8 +220,10 @@ jobs:
               int rc = SegRegions(0, ~0ULL, regs, 128);
               const size_t CH = 0x80000;
               uint8_t *buf = (uint8_t *)malloc(CH);
+              time_t t0 = time(NULL);
               for (int i = 0; i < rc; i++) {
                   for (uint64_t a = regs[i].s; a < regs[i].e; a += CH) {
+                      if (time(NULL) - t0 > 15) { free(buf); return false; }
                       size_t len = (size_t)((regs[i].e - a) < CH ? (regs[i].e - a) : CH);
                       if (len < 0x80) break;
                       if (!mem_read(a, buf, len)) continue;
