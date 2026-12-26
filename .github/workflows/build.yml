@@ -924,6 +924,13 @@ jobs:
               }
           }
           SRC
+          sed -i '/mach_vm\.h/d' EzMenu.mm
+          sed -i 's/mach_vm_address_t/vm_address_t/g' EzMenu.mm
+          sed -i 's/mach_vm_size_t/vm_size_t/g' EzMenu.mm
+          sed -i 's/mach_vm_read_overwrite/vm_read_overwrite/g' EzMenu.mm
+          sed -i 's/mach_vm_write/vm_write/g' EzMenu.mm
+          sed -i 's/mach_vm_region_recurse/vm_region_recurse_64/g' EzMenu.mm
+
           SDK="$PWD/sdks/iPhoneOS14.5.sdk"
           clang++ -target arm64-apple-ios14.0 -isysroot "$SDK" \
             -F"$SDK/System/Library/Frameworks" \
