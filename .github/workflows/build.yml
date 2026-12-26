@@ -54,6 +54,7 @@ jobs:
           static bool g_Ready = false;
           static bool g_Resolving = false;
           static char g_Status[128] = "init";
+          static int g_ReadFails = 0;
 
           static vm_map_t gTask = MACH_PORT_NULL;
           static uint64_t gTextStart = 0, gTextEnd = 0;
@@ -101,40 +102,21 @@ jobs:
               return g_MemInit;
           }
 
-          static int ListRegions(uint64_t lo, uint64_t hi, Seg *out, int max) {
-              uint64_t addr = lo;
-              int n = 0;
-              while (addr < hi && n < max) {
-                  mach_vm_address_t a = addr;
-                  mach_vm_size_t size = 0;
-                  vm_region_submap_info_data_64_t info;
-                  mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
-                  uint32_t depth = 1;
-                  if (mach_vm_region_recurse(gTask, &a, &size, &depth,
-                                             (vm_region_recurse_info_t)&info, &cnt) != KERN_SUCCESS) break;
-                  if (size == 0) break;
-                  if (info.is_submap) { addr = a + size; continue; }
-                  if (info.protection & VM_PROT_READ) {
-                      uint64_t s = a < lo ? lo : a;
-                      uint64_t e = a + size;
-                      if (e > hi) e = hi;
-                      if (e > s) { out[n].s = s; out[n].e = e; n++; }
-                  }
-                  addr = a + size;
+          static size_t read_soft(uint64_t addr, uint8_t *buf, size_t len) {
+              if (mem_read(addr, buf, len)) return len;
+              g_ReadFails++;
+              size_t done = 0;
+              while (done < len) {
+                  size_t p = 0x4000;
+                  if (len - done < p) p = len - done;
+                  if (!mem_read(addr + done, buf + done, p)) memset(buf + done, 0, p);
+                  done += p;
               }
-              return n;
+              return len;
           }
 
-          static int SegRegions(uint64_t lo, uint64_t hi, Seg *out, int max) {
-              int n = 0;
-              for (int i = 0; i < gSegCount && n < max; i++) {
-                  uint64_t s = gSegs[i].s > lo ? gSegs[i].s : lo;
-                  uint64_t e = gSegs[i].e < hi ? gSegs[i].e : hi;
-                  if (e <= s) continue;
-                  n += ListRegions(s, e, out + n, max - n);
-              }
-              return n;
-          }
+          static const size_t STEP = 0x10000;
+          static const size_t OVER = 0x1000;
 
           static uint8_t *gNames = nullptr;
           static void **gChunks = nullptr;
@@ -168,36 +150,37 @@ jobs:
 
           static bool FindNamesAnchor(void) {
               static const uint8_t pat[7] = { 0x08, 0x00, 'N', 'o', 'n', 'e', 0x00 };
-              Seg regs[128];
-              int rc = SegRegions(0, ~0ULL, regs, 128);
-              if (!rc) return false;
-              const size_t CH = 0x80000;
+              const size_t CH = STEP + OVER;
               uint8_t *buf = (uint8_t *)malloc(CH);
               uint64_t ents[8];
               int ec = 0;
               time_t t0 = time(NULL);
 
-              for (int i = 0; i < rc && ec < 8; i++) {
-                  for (uint64_t a = regs[i].s; a < regs[i].e; a += CH) {
-                      if (time(NULL) - t0 > 10) break;
-                      size_t len = (size_t)((regs[i].e - a) < CH ? (regs[i].e - a) : CH);
+              for (int i = 0; i < gSegCount && ec < 8; i++) {
+                  for (uint64_t a = gSegs[i].s; a < gSegs[i].e; a += STEP) {
+                      if (time(NULL) - t0 > 20) break;
+                      size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
                       if (len < 8) break;
-                      if (!mem_read(a, buf, len)) continue;
-                      for (size_t o = 0; o + 7 <= len && ec < 8; o++) {
-                          if (memcmp(buf + o, pat, 7)) continue;
-                          ents[ec++] = a + o;
+                      read_soft(a, buf, len);
+                      uint8_t *p = buf, *end = buf + len - 7;
+                      while (p < end && ec < 8) {
+                          uint8_t *hit = (uint8_t *)memchr(p, 0x08, (size_t)(end - p));
+                          if (!hit) break;
+                          if (!memcmp(hit, pat, 7)) ents[ec++] = a + (uint64_t)(hit - buf);
+                          p = hit + 1;
                       }
                   }
               }
               if (!ec) { free(buf); return false; }
 
-              for (int i = 0; i < rc; i++) {
-                  for (uint64_t a = regs[i].s; a < regs[i].e; a += CH) {
-                      if (time(NULL) - t0 > 20) break;
-                      size_t len = (size_t)((regs[i].e - a) < CH ? (regs[i].e - a) : CH);
+              for (int i = 0; i < gSegCount; i++) {
+                  for (uint64_t a = gSegs[i].s; a < gSegs[i].e; a += STEP) {
+                      if (time(NULL) - t0 > 45) break;
+                      size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
                       if (len < 8) break;
-                      if (!mem_read(a, buf, len)) continue;
-                      for (size_t o = 0; o + 8 <= len; o += 8) {
+                      read_soft(a, buf, len);
+                      size_t lim = len & ~(size_t)7;
+                      for (size_t o = 0; o + 8 <= lim; o += 8) {
                           uint64_t v = *(uint64_t *)(buf + o);
                           for (int k = 0; k < ec; k++) {
                               if (v != ents[k]) continue;
@@ -216,17 +199,15 @@ jobs:
           }
 
           static bool FindNamesStruct(void) {
-              Seg regs[128];
-              int rc = SegRegions(0, ~0ULL, regs, 128);
-              const size_t CH = 0x80000;
+              const size_t CH = STEP + OVER;
               uint8_t *buf = (uint8_t *)malloc(CH);
               time_t t0 = time(NULL);
-              for (int i = 0; i < rc; i++) {
-                  for (uint64_t a = regs[i].s; a < regs[i].e; a += CH) {
-                      if (time(NULL) - t0 > 15) { free(buf); return false; }
-                      size_t len = (size_t)((regs[i].e - a) < CH ? (regs[i].e - a) : CH);
+              for (int i = 0; i < gSegCount; i++) {
+                  for (uint64_t a = gSegs[i].s; a < gSegs[i].e; a += STEP) {
+                      if (time(NULL) - t0 > 25) { free(buf); return false; }
+                      size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
                       if (len < 0x80) break;
-                      if (!mem_read(a, buf, len)) continue;
+                      read_soft(a, buf, len);
                       for (size_t o = 0; o + 0x40 < len; o += 8) {
                           uint32_t cb = *(uint32_t *)(buf + o + 4);
                           uint32_t cur = *(uint32_t *)(buf + o + 8);
@@ -262,17 +243,15 @@ jobs:
           }
 
           static bool FindObjects(void) {
-              Seg regs[128];
-              int rc = SegRegions(0, ~0ULL, regs, 128);
-              const size_t CH = 0x80000;
+              const size_t CH = STEP + OVER;
               uint8_t *buf = (uint8_t *)malloc(CH);
               time_t t0 = time(NULL);
-              for (int i = 0; i < rc; i++) {
-                  for (uint64_t a = regs[i].s; a < regs[i].e; a += CH) {
-                      if (time(NULL) - t0 > 20) { free(buf); return false; }
-                      size_t len = (size_t)((regs[i].e - a) < CH ? (regs[i].e - a) : CH);
+              for (int i = 0; i < gSegCount; i++) {
+                  for (uint64_t a = gSegs[i].s; a < gSegs[i].e; a += STEP) {
+                      if (time(NULL) - t0 > 30) { free(buf); return false; }
+                      size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
                       if (len < 0x20) break;
-                      if (!mem_read(a, buf, len)) continue;
+                      read_soft(a, buf, len);
                       for (size_t o = 0; o + 0x20 < len; o += 8) {
                           uint64_t chunks = *(uint64_t *)(buf + o);
                           int32_t maxe = *(int32_t *)(buf + o + 8);
@@ -296,14 +275,26 @@ jobs:
 
           static bool sdk_init(void) {
               if (gChunks && gNames) return true;
+              g_ReadFails = 0;
               if (!gNames) {
+                  strcpy(g_Status, "names");
                   if (!FindNamesAnchor()) {
                       strcpy(g_Status, "names2");
-                      if (!FindNamesStruct()) return false;
+                      if (!FindNamesStruct()) {
+                          char b[64];
+                          snprintf(b, sizeof(b), "names fail r%d s%d", g_ReadFails, gSegCount);
+                          strcpy(g_Status, b);
+                          return false;
+                      }
                   }
               }
               strcpy(g_Status, "objects");
-              if (!gChunks && !FindObjects()) return false;
+              if (!gChunks && !FindObjects()) {
+                  char b[64];
+                  snprintf(b, sizeof(b), "obj fail r%d n%d", g_ReadFails, gNum);
+                  strcpy(g_Status, b);
+                  return false;
+              }
               return true;
           }
 
@@ -456,7 +447,7 @@ jobs:
               g_Resolving = true;
               strcpy(g_Status, "mem");
               if (!mem_init()) { strcpy(g_Status, "mem fail"); g_Resolving = false; return; }
-              if (!sdk_init()) { strcpy(g_Status, "sdk fail"); g_Resolving = false; return; }
+              if (!sdk_init()) { g_Resolving = false; return; }
 
               if (!g_World) {
                   strcpy(g_Status, "world");
@@ -924,13 +915,6 @@ jobs:
               }
           }
           SRC
-          sed -i '/mach_vm\.h/d' EzMenu.mm
-          sed -i 's/mach_vm_address_t/vm_address_t/g' EzMenu.mm
-          sed -i 's/mach_vm_size_t/vm_size_t/g' EzMenu.mm
-          sed -i 's/mach_vm_read_overwrite/vm_read_overwrite/g' EzMenu.mm
-          sed -i 's/mach_vm_write/vm_write/g' EzMenu.mm
-          sed -i 's/mach_vm_region_recurse/vm_region_recurse_64/g' EzMenu.mm
-
           SDK="$PWD/sdks/iPhoneOS14.5.sdk"
           clang++ -target arm64-apple-ios14.0 -isysroot "$SDK" \
             -F"$SDK/System/Library/Frameworks" \
