@@ -56,13 +56,14 @@ jobs:
           static bool g_Resolving = false;
           static char g_Status[128] = "init";
           static int g_ReadFails = 0;
+          static time_t g_LastTry = 0;
 
           static vm_map_t gTask = MACH_PORT_NULL;
           static bool g_MemInit = false;
 
           #define MAXSEG 8192
           #define MAXIMG 48
-          #define SCAN_BUDGET (8000ULL << 20)
+          #define SCAN_BUDGET (10000ULL << 20)
           struct Seg { uint64_t s, e; };
           static Seg gSegs[MAXSEG];
           static int gSegCount = 0;
@@ -219,7 +220,7 @@ jobs:
           static const size_t OVER = 0x1000;
 
           static uint8_t *gNames = nullptr;
-          static int g_NamesOff = 0x10;
+          static int g_NamesOff = 0;
           static int g_BlockShift = 16;
           static void **gChunks = nullptr;
           static int32_t gNum = 0;
@@ -244,11 +245,11 @@ jobs:
               const char *n0 = NameEntry(0);
               if (!n0 || strcmp(n0, "None")) return false;
               int prop = 0;
-              for (int32_t i = 1; i <= 14; i++) {
+              for (int32_t i = 1; i <= 16; i++) {
                   const char *s = NameEntry(i);
                   if (s && strstr(s, "Property")) prop++;
               }
-              return prop >= 2;
+              return prop >= 3;
           }
 
           static bool TryNames(uint64_t cand, int off, int shift) {
@@ -265,10 +266,13 @@ jobs:
               return false;
           }
 
-          static bool TryAnyLayout(uint64_t at) {
-              if (TryNames(at - 0x10, 0x10, 16)) return true;
-              if (TryNames(at, 0x00, 14)) return true;
-              if (TryNames(at - 0x08, 0x08, 14)) return true;
+          /* slot = adres komorki z wskaznikiem na blok 0; traktujemy go jako Blocks[0] */
+          static bool TrySlot(uint64_t slot) {
+              if (slot & 7) return false;
+              if (TryNames(slot, 0, 16)) return true;
+              if (TryNames(slot, 0, 15)) return true;
+              if (TryNames(slot, 0, 14)) return true;
+              if (TryNames(slot, 0, 13)) return true;
               return false;
           }
 
@@ -278,32 +282,38 @@ jobs:
               if (!a) return false;
               uint64_t v = r<uint64_t>(a);
               if (v < 0x10000) return false;
-              if (TryNames(v, 0x10, 16)) return true;
-              if (TryNames(v, 0x00, 14)) return true;
+              static const int offs[] = { 0x10, 0x48, 0xD0, 0x08, 0x00, 0x18, 0x20, 0x28, 0x30 };
+              for (int i = 0; i < (int)(sizeof(offs) / sizeof(offs[0])); i++)
+                  if (TrySlot(v + offs[i])) return true;
               return false;
           }
 
-          /* Kotwice: bloki FNameEntry sa alokowane stronicowo i zaczynaja sie od "None".
-             Sprawdzamy tylko adresy wyrownane do 0x1000 - to eliminuje 99.9% smieci. */
-          static int FindAnchors(uint64_t *ents, time_t deadline) {
+          /* Kotwice: blok 0 puli nazw zaczyna sie od wpisu "None" (08 00 'N' 'o' 'n' 'e' 00),
+             a pod +8 lezy wpis "ByteProperty" (18 00 'B' 'y' 't' 'e' ...).
+             Bloki sa alokowane stronicowo, wiec sprawdzamy tylko adresy wyrownane do 0x1000. */
+          static int FindAnchors(uint64_t *strong, int *strongN, uint64_t *weak, int *weakN, time_t deadline) {
               static const uint8_t pat[7] = { 0x08, 0x00, 'N', 'o', 'n', 'e', 0x00 };
-              int ec = 0;
-              for (int i = 0; i < gSegCount && ec < 48; i++) {
+              static const uint8_t pat2[4] = { 0x18, 0x00, 'B', 'y' };
+              *strongN = 0;
+              *weakN = 0;
+              for (int i = 0; i < gSegCount; i++) {
+                  if (*strongN >= 16 && *weakN >= 32) return 1;
                   uint64_t p = (gSegs[i].s + 0xFFF) & ~0xFFFULL;
-                  for (; p + 8 < gSegs[i].e && ec < 48; p += 0x1000) {
-                      if ((p & 0xFFFFF) == 0 && time(NULL) > deadline) return ec;
-                      uint8_t b[8];
-                      if (!mem_read(p, b, 8)) { g_ReadFails++; continue; }
+                  for (; p + 16 < gSegs[i].e; p += 0x1000) {
+                      if ((p & 0xFFFFF) == 0 && time(NULL) > deadline) return 1;
+                      uint8_t b[16];
+                      if (!mem_read(p, b, 16)) { g_ReadFails++; continue; }
                       if (memcmp(b, pat, 7)) continue;
-                      bool dup = false;
-                      for (int k = 0; k < ec; k++) if (ents[k] == p) { dup = true; break; }
-                      if (!dup) ents[ec++] = p;
+                      if (!memcmp(b + 8, pat2, 4) && *strongN < 16) strong[(*strongN)++] = p;
+                      else if (*weakN < 32) weak[(*weakN)++] = p;
+                      if (*strongN >= 16 && *weakN >= 32) return 1;
                   }
               }
-              return ec;
+              return 1;
           }
 
-          static bool FindNamesPtrs(uint64_t *ents, int ec, uint8_t *buf, time_t deadline) {
+          static bool ScanSlots(uint64_t *ents, int ec, uint8_t *buf, time_t deadline) {
+              if (!ec) return false;
               const size_t CH = STEP + OVER;
               for (int i = 0; i < gSegCount; i++) {
                   for (uint64_t a = gSegs[i].s; a + 0x40 < gSegs[i].e; a += STEP) {
@@ -318,13 +328,15 @@ jobs:
                           if (v & 0xFFF) continue;
                           for (int k = 0; k < ec; k++) {
                               if (v != ents[k]) continue;
-                              if (TryAnyLayout(a + o)) return true;
+                              if (TrySlot(a + o)) return true;
                           }
                       }
                   }
               }
               return false;
           }
+
+          static int g_AnchorStrong = 0, g_AnchorWeak = 0;
 
           static bool FindNames(void) {
               const size_t CH = STEP + OVER;
@@ -336,22 +348,22 @@ jobs:
               strcpy(g_Status, "sym");
               if (NamesFromSym()) { free(buf); return true; }
 
-              uint64_t ents[48];
+              uint64_t strong[16], weak[32];
               strcpy(g_Status, "names");
-              int ec = FindAnchors(ents, t0 + 90);
+              FindAnchors(strong, &g_AnchorStrong, weak, &g_AnchorWeak, t0 + 90);
+
               char b[64];
-              snprintf(b, sizeof(b), "names a%d", ec);
+              snprintf(b, sizeof(b), "names s%d w%d", g_AnchorStrong, g_AnchorWeak);
               strcpy(g_Status, b);
-              bool ok = false;
-              if (ec) {
-                  strcpy(g_Status, "names2");
-                  ok = FindNamesPtrs(ents, ec, buf, t0 + 300);
-              }
+
+              bool ok = ScanSlots(strong, g_AnchorStrong, buf, t0 + 210);
+              if (!ok) ok = ScanSlots(weak, g_AnchorWeak, buf, t0 + 340);
               free(buf);
               return ok;
           }
 
           static bool ChunkOk(uint64_t chunks, int32_t chunk) {
+              if (chunk < 0) return false;
               uint64_t c = r<uint64_t>(chunks + chunk * 8);
               if (c < 0x10000) return false;
               uint64_t obj = r<uint64_t>(c);
@@ -364,18 +376,35 @@ jobs:
               return on && on[0] >= 32 && on[0] <= 126;
           }
 
+          static bool TryObjects(uint64_t chunks, int32_t nume, int32_t maxc) {
+              if (chunks < 0x10000 || (chunks & 7)) return false;
+              if (nume < 0x1000 || nume > 0x4000000) return false;
+              if (maxc < 1 || maxc > 0x800) return false;
+              if ((int64_t)maxc * 0x10000 < (int64_t)nume) return false;
+              if (!ChunkOk(chunks, 0)) return false;
+              if (maxc > 1 && !ChunkOk(chunks, maxc - 1)) return false;
+              gChunks = (void **)chunks;
+              gNum = nume;
+              return true;
+          }
+
           static bool ObjectsFromSym(void) {
               uint64_t a = (uint64_t)sym("GObjects");
               if (!a) a = (uint64_t)sym("_GObjects");
               if (!a) return false;
-              uint64_t chunks = r<uint64_t>(a + 0x18);
-              int32_t nume = r<int32_t>(a + 0x24);
-              int32_t maxc = r<int32_t>(a + 0x28);
-              if (chunks < 0x10000 || nume < 0x1000 || maxc < 2) return false;
-              if (!ChunkOk(chunks, 0)) return false;
-              gChunks = (void **)chunks;
-              gNum = nume;
-              return true;
+              static const int combos[][3] = {
+                  { 0x18, 0x24, 0x28 },
+                  { 0x18, 0x20, 0x28 },
+                  { 0x10, 0x1C, 0x20 },
+                  { 0x00, 0x0C, 0x10 },
+              };
+              for (int i = 0; i < 4; i++) {
+                  uint64_t ch = r<uint64_t>(a + combos[i][0]);
+                  int32_t ne = r<int32_t>(a + combos[i][1]);
+                  int32_t mc = r<int32_t>(a + combos[i][2]);
+                  if (TryObjects(ch, ne, mc)) return true;
+              }
+              return false;
           }
 
           static bool FindObjects(void) {
@@ -385,21 +414,20 @@ jobs:
               time_t t0 = time(NULL);
               for (int i = 0; i < gSegCount; i++) {
                   for (uint64_t a = gSegs[i].s; a + 0x40 < gSegs[i].e; a += STEP) {
-                      if (time(NULL) - t0 > 240) { free(buf); return false; }
+                      if (time(NULL) - t0 > 300) { free(buf); return false; }
                       size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
                       if (len < 0x20) break;
                       read_soft(a, buf, len);
                       for (size_t o = 0; o + 0x20 < len; o += 8) {
                           uint64_t chunks = *(uint64_t *)(buf + o);
-                          if (chunks < 0x10000) continue;
+                          if (chunks < 0x10000 || (chunks & 7)) continue;
                           int32_t maxe = *(int32_t *)(buf + o + 8);
                           int32_t nume = *(int32_t *)(buf + o + 0xC);
                           int32_t maxc = *(int32_t *)(buf + o + 0x10);
-                          if (maxe < 0x10000 || nume < 0x8000 || nume > maxe) continue;
-                          if (maxc < 2 || maxc > 0x40000) continue;
-                          if (chunks & 7) continue;
+                          if (maxe < 0x1000 || nume < 0x1000 || nume > maxe) continue;
+                          if (maxc < 1 || maxc > 0x800) continue;
+                          if ((int64_t)maxc * 0x10000 < (int64_t)nume) continue;
                           if (!ChunkOk(chunks, 0)) continue;
-                          if (!ChunkOk(chunks, maxc / 2)) continue;
                           if (!ChunkOk(chunks, maxc - 1)) continue;
                           gChunks = (void **)chunks;
                           gNum = nume;
@@ -418,8 +446,8 @@ jobs:
               if (!gNames) {
                   if (!FindNames()) {
                       char b[96];
-                      snprintf(b, sizeof(b), "names fail r%d s%d e%d",
-                               g_ReadFails, gSegCount, gEngineImgs);
+                      snprintf(b, sizeof(b), "names fail r%d s%d e%d a%d/%d",
+                               g_ReadFails, gSegCount, gEngineImgs, g_AnchorStrong, g_AnchorWeak);
                       strcpy(g_Status, b);
                       return false;
                   }
@@ -500,7 +528,9 @@ jobs:
           }
 
           static uint64_t FindWorld(void) {
-              for (int32_t i = 0; i < sdk_count(); i++) {
+              int32_t cap = sdk_count();
+              if (cap > 3000000) cap = 3000000;
+              for (int32_t i = 0; i < cap; i++) {
                   uint64_t o = sdk_object_at(i);
                   if (!o) continue;
                   const char *cn = sdk_class_name(o);
@@ -593,6 +623,7 @@ jobs:
           static void game_resolve(void) {
               if (g_Resolving) return;
               g_Resolving = true;
+              g_LastTry = time(NULL);
 
               strcpy(g_Status, "mem");
               if (!mem_init()) FAIL("mem fail");
@@ -961,6 +992,7 @@ jobs:
               [g_Panel addSubview:re];
 
               [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:YES block:^(NSTimer *tm) {
+                  if (time(NULL) - g_LastTry < 25) return;
                   if (!g_Ready || !g_LocalPawn)
                       dispatch_async(dispatch_get_global_queue(0, 0), ^{ game_resolve(); });
               }];
