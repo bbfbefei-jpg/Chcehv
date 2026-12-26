@@ -62,9 +62,10 @@ jobs:
           static vm_map_t gTask = MACH_PORT_NULL;
           static bool g_MemInit = false;
 
-          #define MAXSEG 16384
+          #define MAXSEG 32768
           #define MAXIMG 48
           #define SCAN_BUDGET (16000ULL << 20)
+          #define MIN_SEG 0x4000ULL
           struct Seg { uint64_t s, e; };
           static Seg gSegs[MAXSEG];
           static uint8_t gSegKind[MAXSEG];
@@ -77,6 +78,9 @@ jobs:
 
           static uint64_t g_HS[MAXSEG], g_HE[MAXSEG];
           static int g_HN = 0;
+
+          static int g_Order[MAXSEG];
+          static int g_OrderN = 0;
 
           static bool mem_read(uint64_t addr, void *out, size_t len) {
               if (!addr || !out || !len) return false;
@@ -104,7 +108,7 @@ jobs:
               if (n > 255) n = 255;
               for (size_t i = 0; i < n; i++) low[i] = (char)tolower((unsigned char)nm[i]);
               low[n] = 0;
-              return strstr(low, "ue4") || strstr(low, "fortnite") ||
+              return strstr(low, "ue4") || strstr(low, "ue5") || strstr(low, "fortnite") ||
                      strstr(low, "unreal") || strstr(low, "shipping");
           }
 
@@ -156,22 +160,30 @@ jobs:
               return tot;
           }
 
-          static void collect_heap(void) {
-              vm_address_t a = 0x10000;
-              int guard = 0;
-              while (a < 0x10000000000ULL && gSegCount < MAXSEG - 16 && guard < 900000) {
-                  guard++;
+          static void walk_regions(vm_address_t a, natural_t depth, int *guard) {
+              while (a < 0x10000000000ULL && gSegCount < MAXSEG - 16 && *guard < 2000000) {
+                  (*guard)++;
                   vm_size_t size = 0;
                   vm_region_submap_info_data_64_t info;
                   mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
-                  natural_t depth = 0;
-                  kern_return_t kr = vm_region_recurse_64(gTask, &a, &size, &depth, (vm_region_recurse_info_t)&info, &cnt);
+                  natural_t d = depth;
+                  kern_return_t kr = vm_region_recurse_64(gTask, &a, &size, &d, (vm_region_recurse_info_t)&info, &cnt);
                   if (kr != KERN_SUCCESS || !size) break;
+                  if (info.is_submap) {
+                      walk_regions(a, d + 1, guard);
+                      a += size;
+                      continue;
+                  }
                   bool rw = (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE);
-                  if (rw && !info.is_submap && size >= 0x4000 && size <= 0xC0000000ULL)
+                  if (rw && size >= MIN_SEG && size <= 0xC0000000ULL)
                       add_seg(a, a + size, SK_HEAP);
                   a += size;
               }
+          }
+
+          static void collect_heap(void) {
+              int guard = 0;
+              walk_regions(0x10000, 0, &guard);
           }
 
           static int cmpSeg(const void *a, const void *b) {
@@ -192,7 +204,7 @@ jobs:
           }
 
           static bool HeapHas(uint64_t v) {
-              if (v < g_HeapMin || v >= g_HeapMax) return false;
+              if (!g_HN || v < g_HeapMin || v >= g_HeapMax) return false;
               int lo = 0, hi = g_HN - 1, best = -1;
               while (lo <= hi) {
                   int m = (lo + hi) >> 1;
@@ -261,21 +273,24 @@ jobs:
           static uint8_t *gNames = nullptr;
           static int g_NamesOff = 0;
           static int g_BlockShift = 16;
-          static void **gChunks = nullptr;
-          static int32_t gNum = 0;
+          static int g_Hdr = 2;
           static char gNameBuf[256];
 
           static const char *NameEntry(int32_t idx) {
               if (!gNames || idx < 0) return nullptr;
               int32_t block = idx >> g_BlockShift;
               int32_t off = idx & ((1 << g_BlockShift) - 1);
-              uint64_t blk = r<uint64_t>((uint64_t)gNames + g_NamesOff + block * 8);
+              uint64_t blk = r<uint64_t>((uint64_t)gNames + g_NamesOff + (uint64_t)block * 8);
               if (blk < 0x10000) return nullptr;
               uint16_t hdr = r<uint16_t>(blk + off);
-              if (hdr & 1) return nullptr;
+              if (hdr & 1) return nullptr;              /* wide */
               int len = hdr >> 1;
               if (len < 1 || len > 200) return nullptr;
-              if (!mem_read(blk + off + 2, gNameBuf, len)) return nullptr;
+              if (g_Hdr == 4) {
+                  uint16_t low = r<uint16_t>(blk + off + 2);
+                  if ((low & 1) || (low >> 1) != len) return nullptr;
+              }
+              if (!mem_read(blk + off + g_Hdr, gNameBuf, len)) return nullptr;
               gNameBuf[len] = 0;
               return gNameBuf;
           }
@@ -291,26 +306,28 @@ jobs:
               return prop >= 3;
           }
 
-          static bool TryNames(uint64_t cand, int off, int shift) {
+          static bool TryNames(uint64_t cand, int off, int shift, int hdr) {
               if (cand & 7) return false;
               uint8_t *prevN = gNames;
-              int prevO = g_NamesOff, prevS = g_BlockShift;
+              int prevO = g_NamesOff, prevS = g_BlockShift, prevH = g_Hdr;
               gNames = (uint8_t *)cand;
               g_NamesOff = off;
               g_BlockShift = shift;
+              g_Hdr = hdr;
               if (NamesSane()) return true;
               gNames = prevN;
               g_NamesOff = prevO;
               g_BlockShift = prevS;
+              g_Hdr = prevH;
               return false;
           }
 
-          static bool TrySlot(uint64_t slot) {
+          static bool TrySlot(uint64_t slot, int hdr) {
               if (slot & 7) return false;
-              if (TryNames(slot, 0, 16)) return true;
-              if (TryNames(slot, 0, 15)) return true;
-              if (TryNames(slot, 0, 14)) return true;
-              if (TryNames(slot, 0, 13)) return true;
+              if (TryNames(slot, 0, 16, hdr)) return true;
+              if (TryNames(slot, 0, 15, hdr)) return true;
+              if (TryNames(slot, 0, 14, hdr)) return true;
+              if (TryNames(slot, 0, 13, hdr)) return true;
               return false;
           }
 
@@ -320,70 +337,151 @@ jobs:
               if (!a) return false;
               uint64_t v = r<uint64_t>(a);
               if (v < 0x10000) return false;
-              static const int offs[] = { 0x10, 0x48, 0xD0, 0x08, 0x00, 0x18, 0x20, 0x28, 0x30 };
+              /* GNames w UE4.23+ to obiekt FNamePool: probujemy i sam wskaznik,
+                 i adres globalnej zmiennej z pominieciem FRWLock */
+              static const int offs[] = { 0x10, 0x08, 0x00, 0x18, 0x20, 0x28, 0x30, 0x48, 0xD0 };
               for (int i = 0; i < (int)(sizeof(offs) / sizeof(offs[0])); i++)
-                  if (TrySlot(v + offs[i])) return true;
+                  if (TrySlot(v + offs[i], 2)) return true;
+              for (int i = 0; i < (int)(sizeof(offs) / sizeof(offs[0])); i++)
+                  if (TrySlot(a + offs[i], 2)) return true;
               return false;
           }
 
-          static uint64_t g_Anch[128];
+          static uint64_t g_Anch[256];
           static int g_AnchorStrong = 0, g_AnchorWeak = 0;
           static int g_RunTests = 0;
 
           static void pushAnchor(uint64_t a, bool strong) {
-              if (strong) { if (g_AnchorStrong < 64) g_Anch[g_AnchorStrong++] = a; }
-              else if (g_AnchorWeak < 64) g_Anch[64 + g_AnchorWeak++] = a;
+              if (!strong) return;
+              if (g_AnchorStrong < 256) g_Anch[g_AnchorStrong++] = a;
           }
 
-          /* kotwice tekstowe - bez zalozen o naglowku */
+          static int cmpOrder(const void *a, const void *b) {
+              int x = *(const int *)a, y = *(const int *)b;
+              uint64_t sx = gSegs[x].e - gSegs[x].s, sy = gSegs[y].e - gSegs[y].s;
+              return (sx < sy) ? 1 : (sx > sy) ? -1 : 0;
+          }
+
+          static void buildOrder(int kindFilter) {
+              g_OrderN = 0;
+              for (int i = 0; i < gSegCount && g_OrderN < MAXSEG; i++)
+                  if (kindFilter < 0 || gSegKind[i] == kindFilter) g_Order[g_OrderN++] = i;
+              qsort(g_Order, (size_t)g_OrderN, sizeof(int), cmpOrder);
+          }
+
+          /* Kotwice: adresy wpisow "None" (naglowek 2B lub 4B).
+             Warianty: 08 00 'N''o''n''e' 00  oraz  08 00 08 00 'N''o''n''e' 00.
+             Dodatkowo sasiedztwo "None\0ByteProperty" - najsilniejszy sygnal. */
           static void ScanForAnchors(int kindFilter, time_t deadline) {
               const size_t CH = 4 << 20;
               uint8_t *buf = (uint8_t *)malloc(CH + 64);
               if (!buf) return;
-              for (int i = 0; i < gSegCount; i++) {
-                  if (kindFilter >= 0 && gSegKind[i] != kindFilter) continue;
-                  if (g_AnchorStrong >= 64) break;
-                  for (uint64_t a = gSegs[i].s; a + 64 < gSegs[i].e; a += CH) {
-                      if (time(NULL) > deadline || g_AnchorStrong >= 64) { free(buf); return; }
+              buildOrder(kindFilter);
+
+              for (int k = 0; k < g_OrderN; k++) {
+                  int i = g_Order[k];
+                  if (g_AnchorStrong >= 256) break;
+                  for (uint64_t a = gSegs[i].s; a + 32 < gSegs[i].e; a += CH) {
+                      if (time(NULL) > deadline || g_AnchorStrong >= 256) { free(buf); return; }
                       size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
                       read_soft(a, buf, len);
                       gScanned += len;
-                      for (size_t o = 2; o + 16 < len; o++) {
+                      if (len < 32) break;
+                      for (size_t o = 16; o + 20 < len; o++) {
                           uint8_t c = buf[o];
                           if (c == 'N') {
-                              /* "None\0" z dowolnym parzystym naglowkiem 2..64 */
-                              if (buf[o + 1] == 'o' && buf[o + 2] == 'n' && buf[o + 3] == 'e' &&
-                                  buf[o + 4] == 0 && buf[o - 1] == 0) {
-                                  uint8_t h = buf[o - 2];
-                                  if ((h & 1) == 0 && h >= 2 && h <= 64) pushAnchor(a + o - 2, true);
-                              }
+                              if (buf[o + 1] != 'o' || buf[o + 2] != 'n' || buf[o + 3] != 'e' || buf[o + 4] != 0)
+                                  continue;
+                              uint8_t h2 = buf[o - 2];
+                              if (!(h2 & 1) && h2 >= 2 && h2 <= 64 && buf[o - 1] == 0)
+                                  pushAnchor(a + o, true);
+                              uint8_t h4 = buf[o - 4];
+                              if (!(h4 & 1) && h4 >= 2 && h4 <= 64 && buf[o - 3] == 0 &&
+                                  buf[o - 2] == 8 && buf[o - 1] == 0)
+                                  pushAnchor(a + o, true);
                           } else if (c == 'B') {
-                              /* "ByteProperty" -> cofnij 8 i sprawdz "None" */
-                              if (o >= 10 && !memcmp(buf + o, "ByteProperty", 12)) {
-                                  uint8_t h2 = buf[o - 2];
-                                  if ((h2 & 1) == 0 && h2 >= 2 && h2 <= 64 &&
-                                      buf[o - 9] == 'N' && buf[o - 8] == 'o' && buf[o - 7] == 'n' &&
-                                      buf[o - 6] == 'e' && buf[o - 5] == 0 && buf[o - 11] == 0) {
-                                      uint8_t h1 = buf[o - 12];
-                                      if ((h1 & 1) == 0 && h1 >= 2 && h1 <= 64) pushAnchor(a + o - 12, true);
-                                  }
+                              if (memcmp(buf + o, "ByteProperty", 12)) continue;
+                              /* wariant 2B: [08 00]['N''o''n''e' 00][08 00][ByteProperty] */
+                              if (buf[o - 4] == 0 && buf[o - 5] == 'e' && buf[o - 6] == 'n' &&
+                                  buf[o - 7] == 'o' && buf[o - 8] == 'N' && buf[o - 10] == 0) {
+                                  uint8_t h1 = buf[o - 9];
+                                  if (!(h1 & 1) && h1 >= 2 && h1 <= 64) pushAnchor(a + o - 9, true);
+                              }
+                              /* wariant 4B: dodatkowy naglowek lower-case przed "None" */
+                              if (o >= 20 && buf[o - 5] == 0 && buf[o - 6] == 'e' && buf[o - 7] == 'n' &&
+                                  buf[o - 8] == 'o' && buf[o - 9] == 'N' && buf[o - 11] == 0 &&
+                                  buf[o - 10] == 8 && buf[o - 12] == 0 && buf[o - 14] == 0) {
+                                  uint8_t h1 = buf[o - 13];
+                                  if (!(h1 & 1) && h1 >= 2 && h1 <= 64) pushAnchor(a + o - 13, true);
                               }
                           }
-                          if (g_AnchorStrong >= 64) break;
                       }
                   }
               }
               free(buf);
           }
 
+          #define HSZ 1024
+          static uint64_t hKey[HSZ];
+          static uint8_t hUsed[HSZ];
+          static inline uint32_t hsh(uint64_t v) { return (uint32_t)((v * 0x9E3779B97F4A7C15ULL) >> 54) & (HSZ - 1); }
+          static void hBuild(int n) {
+              memset(hUsed, 0, sizeof(hUsed));
+              for (int i = 0; i < n; i++) {
+                  uint32_t h = hsh(g_Anch[i]);
+                  while (hUsed[h]) h = (h + 1) & (HSZ - 1);
+                  hUsed[h] = 1;
+                  hKey[h] = g_Anch[i];
+              }
+          }
+          static inline bool hHas(uint64_t v) {
+              uint32_t h = hsh(v);
+              for (int i = 0; i < 8; i++) {
+                  if (!hUsed[h]) return false;
+                  if (hKey[h] == v) return true;
+                  h = (h + 1) & (HSZ - 1);
+              }
+              return false;
+          }
+
           static bool TestSlotTarget(uint64_t slot) {
               uint64_t t = r<uint64_t>(slot);
               if (!HeapHas(t)) return false;
-              uint8_t b[10];
-              if (!mem_read(t, b, 10)) return false;
-              if (!(b[0] == 'N' && b[1] == 'o' && b[2] == 'n' && b[3] == 'e' && b[4] == 0)) return false;
+              uint8_t b[12];
+              if (!mem_read(t, b, 12)) return false;
+              int hdr = 0;
+              if (b[0] == 8 && b[1] == 0) {
+                  if (b[2] == 'N' && b[3] == 'o' && b[4] == 'n' && b[5] == 'e' && b[6] == 0) hdr = 2;
+                  else if (b[2] == 8 && b[3] == 0 && b[4] == 'N' && b[5] == 'o' && b[6] == 'n' &&
+                           b[7] == 'e' && b[8] == 0) hdr = 4;
+              }
+              if (!hdr) return false;
               g_RunTests++;
-              return TrySlot(slot);
+              return TrySlot(slot, hdr);
+          }
+
+          static bool ScanSlots(int kindFilter, time_t deadline) {
+              const size_t CH = 2 << 20;
+              uint8_t *buf = (uint8_t *)malloc(CH + 64);
+              if (!buf) return false;
+              buildOrder(kindFilter);
+              for (int k = 0; k < g_OrderN; k++) {
+                  int i = g_Order[k];
+                  for (uint64_t a = gSegs[i].s; a + 0x40 < gSegs[i].e; a += CH) {
+                      if (time(NULL) > deadline || gScanned > SCAN_BUDGET) { free(buf); return false; }
+                      size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
+                      read_soft(a, buf, len);
+                      gScanned += len;
+                      size_t lim = len & ~(size_t)7;
+                      for (size_t o = 0; o + 8 <= lim; o += 8) {
+                          uint64_t v = *(uint64_t *)(buf + o);
+                          if (!hHas(v)) continue;
+                          if (TestSlotTarget(a + o)) { free(buf); return true; }
+                      }
+                  }
+              }
+              free(buf);
+              return false;
           }
 
           static bool NamesByRuns(int kindFilter, int minStreak, time_t deadline) {
@@ -391,9 +489,10 @@ jobs:
               uint8_t *buf = (uint8_t *)malloc(CH + 64);
               if (!buf) return false;
               int streak = 0;
+              buildOrder(kindFilter);
 
-              for (int i = 0; i < gSegCount; i++) {
-                  if (kindFilter >= 0 && gSegKind[i] != kindFilter) continue;
+              for (int k = 0; k < g_OrderN; k++) {
+                  int i = g_Order[k];
                   for (uint64_t a = gSegs[i].s; a + 0x40 < gSegs[i].e; a += CH) {
                       if (time(NULL) > deadline) { free(buf); return false; }
                       size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
@@ -417,84 +516,54 @@ jobs:
               return false;
           }
 
-          #define HSZ 512
-          static uint64_t hKey[HSZ];
-          static uint8_t hUsed[HSZ];
-          static inline uint32_t hsh(uint64_t v) { return (uint32_t)((v * 0x9E3779B97F4A7C15ULL) >> 55) & (HSZ - 1); }
-          static void hBuild(int n) {
-              memset(hUsed, 0, sizeof(hUsed));
-              for (int i = 0; i < n; i++) {
-                  uint32_t h = hsh(g_Anch[i]);
-                  while (hUsed[h]) h = (h + 1) & (HSZ - 1);
-                  hUsed[h] = 1;
-                  hKey[h] = g_Anch[i];
-              }
-          }
-          static inline bool hHas(uint64_t v) {
-              uint32_t h = hsh(v);
-              for (int i = 0; i < 8; i++) {
-                  if (!hUsed[h]) return false;
-                  if (hKey[h] == v) return true;
-                  h = (h + 1) & (HSZ - 1);
-              }
-              return false;
-          }
-
-          static bool ScanSlots(int kindFilter, uint8_t *buf, time_t deadline) {
-              const size_t CH = 2 << 20;
-              for (int i = 0; i < gSegCount; i++) {
-                  if (kindFilter >= 0 && gSegKind[i] != kindFilter) continue;
-                  for (uint64_t a = gSegs[i].s; a + 0x40 < gSegs[i].e; a += CH) {
-                      if (time(NULL) > deadline || gScanned > SCAN_BUDGET) return false;
-                      size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
-                      read_soft(a, buf, len);
-                      gScanned += len;
-                      size_t lim = len & ~(size_t)7;
-                      for (size_t o = 0; o + 8 <= lim; o += 8) {
-                          uint64_t v = *(uint64_t *)(buf + o);
-                          if (!hHas(v)) continue;
-                          if (TrySlot(a + o)) return true;
-                      }
-                  }
-              }
-              return false;
-          }
-
           static bool FindNames(void) {
-              uint8_t *buf = (uint8_t *)malloc((2 << 20) + 64);
-              if (!buf) return false;
               gScanned = 0;
               time_t t0 = time(NULL);
 
               strcpy(g_Status, "sym");
-              if (NamesFromSym()) { free(buf); return true; }
+              if (NamesFromSym()) return true;
 
               g_AnchorStrong = 0;
               g_AnchorWeak = 0;
               g_RunTests = 0;
 
-              strcpy(g_Status, "anchors");
-              ScanForAnchors(-1, t0 + 240);
+              /* 1) kotwice w obrazach (szybko), potem w stercie */
+              strcpy(g_Status, "anch-img");
+              ScanForAnchors(SK_IMAGE, t0 + 20);
+
+              if (g_AnchorStrong) {
+                  char b[64];
+                  snprintf(b, sizeof(b), "anch %d", g_AnchorStrong);
+                  strcpy(g_Status, b);
+                  hBuild(g_AnchorStrong);
+                  strcpy(g_Status, "slots-img");
+                  if (ScanSlots(SK_IMAGE, t0 + 45)) return true;
+              }
+
+              if (g_AnchorStrong < 256) {
+                  strcpy(g_Status, "anchors");
+                  ScanForAnchors(SK_HEAP, t0 + 250);
+              }
 
               char b[64];
-              snprintf(b, sizeof(b), "anch a%d", g_AnchorStrong);
+              snprintf(b, sizeof(b), "anch %d", g_AnchorStrong);
               strcpy(g_Status, b);
 
               if (g_AnchorStrong) {
                   hBuild(g_AnchorStrong);
-                  if (ScanSlots(SK_IMAGE, buf, t0 + 330)) { free(buf); return true; }
-                  if (ScanSlots(-1, buf, t0 + 440)) { free(buf); return true; }
+                  strcpy(g_Status, "slots");
+                  if (ScanSlots(-1, t0 + 420)) return true;
               }
 
               strcpy(g_Status, "runs");
-              if (NamesByRuns(SK_IMAGE, 8, t0 + 540)) { free(buf); return true; }
-              if (NamesByRuns(SK_HEAP, 24, t0 + 660)) { free(buf); return true; }
+              if (NamesByRuns(SK_HEAP, 24, t0 + 540)) return true;
+              if (NamesByRuns(SK_IMAGE, 8, t0 + 600)) return true;
 
               if (g_AnchorStrong) {
+                  hAnchorRebuild:
                   hBuild(g_AnchorStrong);
-                  if (ScanSlots(-1, buf, t0 + 760)) { free(buf); return true; }
+                  if (ScanSlots(-1, t0 + 680)) return true;
               }
-              free(buf);
               return false;
           }
 
@@ -556,8 +625,9 @@ jobs:
               uint8_t *buf = (uint8_t *)malloc(CH + 64);
               if (!buf) return false;
               for (int pass = 0; pass < 2; pass++) {
-                  for (int i = 0; i < gSegCount; i++) {
-                      if (pass == 0 && gSegKind[i] != SK_IMAGE) continue;
+                  buildOrder(pass == 0 ? SK_IMAGE : SK_HEAP);
+                  for (int k = 0; k < g_OrderN; k++) {
+                      int i = g_Order[k];
                       for (uint64_t a = gSegs[i].s; a + 0x40 < gSegs[i].e; a += CH) {
                           if (time(NULL) > deadline) { free(buf); return false; }
                           size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
@@ -590,8 +660,9 @@ jobs:
               const size_t PG = 0x1000;
               uint8_t *buf = (uint8_t *)malloc(PG + 64);
               if (!buf) return false;
-              for (int i = 0; i < gSegCount; i++) {
-                  if (gSegKind[i] != SK_HEAP) continue;
+              buildOrder(SK_HEAP);
+              for (int k = 0; k < g_OrderN; k++) {
+                  int i = g_Order[k];
                   for (uint64_t a = gSegs[i].s; a + PG + 0x20 < gSegs[i].e; a += PG) {
                       if (time(NULL) > deadline) { free(buf); return false; }
                       if (!mem_read(a, buf, PG)) continue;
@@ -667,14 +738,22 @@ jobs:
               const char *cn = sdk_class_name(obj);
               return cn && strstr(cn, sub);
           }
+
+          /* Batchowany odczyt 8-bajtowych pol obiektu - zamiast setek vm_read */
           static int32_t sdk_field_of_class(uint64_t obj, const char *clsContains, uint32_t max) {
-              for (uint32_t o = 0; o < max; o += 8) {
-                  uint64_t p = r<uint64_t>(obj + o);
-                  if (p < 0x10000) continue;
-                  uint64_t c = r<uint64_t>(p + 0x10);
-                  if (c < 0x10000) continue;
-                  const char *n = NameEntry(r<int32_t>(c + 0x18));
-                  if (n && strstr(n, clsContains)) return (int32_t)o;
+              uint32_t step = 0x400;
+              uint64_t buf[0x400 / 8];
+              for (uint32_t base = 0; base < max; base += step) {
+                  uint32_t n = (max - base) < step ? (max - base) : step;
+                  if (!mem_read(obj + base, buf, n)) continue;
+                  for (uint32_t o = 0; o + 8 <= n; o += 8) {
+                      uint64_t p = buf[o / 8];
+                      if (p < 0x10000) continue;
+                      uint64_t c = r<uint64_t>(p + 0x10);
+                      if (c < 0x10000) continue;
+                      const char *nm = NameEntry(r<int32_t>(c + 0x18));
+                      if (nm && strstr(nm, clsContains)) return (int32_t)(base + o);
+                  }
               }
               return -1;
           }
@@ -698,9 +777,7 @@ jobs:
               const char *cn = sdk_class_name(g_World);
               return cn && !strcmp(cn, "World");
           }
-          static void DropDynamic(void) {
-              g_PC = 0; g_LocalPawn = 0; g_Target = 0;
-          }
+          static void DropDynamic(void) { g_PC = 0; g_LocalPawn = 0; g_Target = 0; }
 
           static uint64_t G_GameState(void) {
               return (g_World && off_WorldGS >= 0) ? r<uint64_t>(g_World + off_WorldGS) : 0;
@@ -748,16 +825,18 @@ jobs:
               FVector l = r<FVector>(base + 0x10);
               FRotator rr = r<FRotator>(base + 0x1C);
               float f = r<float>(base + 0x28);
-              if (!l.ok() || f < 20) return false;
-              g_CamLoc = l; g_CamRot = rr; g_FOV = f;
+              if (!l.ok() || f < 20 || f > 160) return false;
+              g_CamLoc = l;
+              g_CamRot = rr;
+              g_FOV = f;
               if (loc) *loc = l;
               if (rot) *rot = rr;
               if (fov) *fov = f;
               return true;
           }
 
-          static bool G_WorldToScreen(const FVector &wp, float *sx, float *sy) {
-              if (!G_Camera(nullptr, nullptr, nullptr)) return false;
+          /* Uzywa kamery zbuforowanej w G_Camera (bez ponownego odczytu) */
+          static bool WorldToScreen(const FVector &wp, float *sx, float *sy) {
               float pr = g_CamRot.pitch * (float)M_PI / 180.0f;
               float yr = g_CamRot.yaw * (float)M_PI / 180.0f;
               FVector fwd(cosf(pr) * cosf(yr), cosf(pr) * sinf(yr), sinf(pr));
@@ -1017,14 +1096,14 @@ jobs:
                   FVector base = G_PawnLoc(pawn);
                   if (!base.ok()) continue;
 
-                  float dist = (base - g_CamLoc).len() / 100.0f;
+                  float dist = (base - cam).len() / 100.0f;
                   if (dist > 500.0f) continue;
 
                   if (g_Cfg.esp && g_EntCount < 64) {
                       float sx, sy, bx, by;
                       FVector top = base + FVector(0, 0, 88);
                       FVector bot = base - FVector(0, 0, 88);
-                      if (G_WorldToScreen(top, &sx, &sy) && G_WorldToScreen(bot, &bx, &by)) {
+                      if (WorldToScreen(top, &sx, &sy) && WorldToScreen(bot, &bx, &by)) {
                           float hgt = fabsf(by - sy), wid = hgt * 0.45f;
                           float y1 = sy, y2 = by;
                           if (y2 < y1) { float t = y1; y1 = y2; y2 = t; }
@@ -1243,6 +1322,7 @@ jobs:
           + (void)tick {
               if (g_Ready) Feat_Tick();
               g_StatusLabel.text = @(g_Status);
+              g_StatusLabel.textColor = g_Ready ? UIColor.systemGreenColor : UIColor.systemYellowColor;
           }
 
           @end
@@ -1256,13 +1336,13 @@ jobs:
           SRC
           SDK="$PWD/sdks/iPhoneOS14.5.sdk"
           clang++ -target arm64-apple-ios14.0 -isysroot "$SDK" \
-            -F"$SDK/System/Library/Frameworks" \
-            -std=c++17 -fobjc-arc -fblocks -O2 -w \
-            -dynamiclib -fuse-ld=lld \
-            -Wl,-undefined,dynamic_lookup \
-            -Wl,-install_name,@executable_path/EzMenu.dylib \
-            -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
-            -o EzMenu.dylib EzMenu.mm
+              -F"$SDK/System/Library/Frameworks" \
+              -std=c++17 -fobjc-arc -fblocks -O2 -w \
+              -dynamiclib -fuse-ld=lld \
+              -Wl,-undefined,dynamic_lookup \
+              -Wl,-install_name,@executable_path/EzMenu.dylib \
+              -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
+              -o EzMenu.dylib EzMenu.mm
       - uses: actions/upload-artifact@v4
         with:
           name: EzMenu
