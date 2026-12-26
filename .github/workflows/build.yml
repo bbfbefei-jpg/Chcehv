@@ -60,10 +60,12 @@ jobs:
           static uint64_t gTextStart = 0, gTextEnd = 0;
           static bool g_MemInit = false;
 
+          #define MAXSEG 256
           struct Seg { uint64_t s, e; };
-          static Seg gSegs[80];
+          static Seg gSegs[MAXSEG];
           static int gSegCount = 0;
           static int gImgCount = 0;
+          static uint64_t gTopData = 0;
 
           static bool mem_read(uint64_t addr, void *out, size_t len) {
               if (!addr || !out || !len) return false;
@@ -78,52 +80,90 @@ jobs:
           template <typename T> static inline T r(uint64_t a) { T v{}; mem_read(a, &v, sizeof(T)); return v; }
           template <typename T> static inline bool w(uint64_t a, T v) { return mem_write(a, &v, sizeof(T)); }
 
-          static void sort_segs(void) {
-              for (int i = 1; i < gSegCount; i++) {
+          static void sort_range(int a, int b) {
+              for (int i = a + 1; i < b; i++) {
                   Seg k = gSegs[i];
                   int j = i - 1;
-                  while (j >= 0 && (gSegs[j].e - gSegs[j].s) < (k.e - k.s)) { gSegs[j + 1] = gSegs[j]; j--; }
+                  while (j >= a && (gSegs[j].e - gSegs[j].s) < (k.e - k.s)) { gSegs[j + 1] = gSegs[j]; j--; }
                   gSegs[j + 1] = k;
               }
+          }
+
+          static uint64_t img_data_size(const struct mach_header_64 *hdr, intptr_t slide) {
+              uint64_t cmd = (uint64_t)(hdr + 1), tot = 0;
+              for (uint32_t k = 0; k < hdr->ncmds; k++) {
+                  struct load_command *lc = (struct load_command *)cmd;
+                  if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize) {
+                      struct segment_command_64 *sc = (struct segment_command_64 *)lc;
+                      if (sc->vmsize && !strcmp(sc->segname, "__TEXT")) {
+                          (void)slide;
+                      } else if (sc->vmsize && !strncmp(sc->segname, "__DATA", 6) && (sc->initprot & VM_PROT_READ)) {
+                          tot += sc->vmsize;
+                      }
+                  }
+                  cmd += lc->cmdsize;
+              }
+              return tot;
           }
 
           static bool mem_init(void) {
               if (g_MemInit) return true;
               gTask = mach_task_self();
               uint32_t n = _dyld_image_count();
-              uint64_t bestT = 0, bestTE = 0, bestSize = 0;
+
+              struct Best { uint32_t idx; uint64_t size; } best[4] = {};
               for (uint32_t i = 0; i < n; i++) {
                   const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(i);
-                  intptr_t slide = _dyld_get_image_vmaddr_slide(i);
                   if (!hdr || hdr->magic != MH_MAGIC_64) continue;
+                  gImgCount++;
+                  uint64_t sz = img_data_size(hdr, _dyld_get_image_vmaddr_slide(i));
+                  if (!sz) continue;
+                  for (int b = 0; b < 4; b++) {
+                      if (sz > best[b].size) {
+                          for (int m = 3; m > b; m--) best[m] = best[m - 1];
+                          best[b].idx = i;
+                          best[b].size = sz;
+                          break;
+                      }
+                  }
+              }
+
+              uint64_t bestT = 0, bestTE = 0, bestTot = 0;
+              for (int b = 0; b < 4; b++) {
+                  if (!best[b].size) break;
+                  const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(best[b].idx);
+                  intptr_t slide = _dyld_get_image_vmaddr_slide(best[b].idx);
+                  if (!hdr || hdr->magic != MH_MAGIC_64) continue;
+                  uint64_t tS = 0, tE = 0;
                   uint64_t cmd = (uint64_t)(hdr + 1);
-                  uint64_t tS = 0, tE = 0, tot = 0;
+                  int from = gSegCount;
                   for (uint32_t k = 0; k < hdr->ncmds; k++) {
                       struct load_command *lc = (struct load_command *)cmd;
                       if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize) {
                           struct segment_command_64 *sc = (struct segment_command_64 *)lc;
-                          if (sc->vmsize) {
-                              uint64_t s = sc->vmaddr + slide, e = s + sc->vmsize;
-                              if (!strcmp(sc->segname, "__TEXT")) { tS = s; tE = e; }
-                              else if (!strncmp(sc->segname, "__DATA", 6) && (sc->initprot & VM_PROT_READ) && gSegCount < 79) {
-                                  gSegs[gSegCount].s = s; gSegs[gSegCount].e = e;
-                                  gSegCount++;
-                                  tot += sc->vmsize;
-                              }
+                          if (sc->vmsize && !strcmp(sc->segname, "__TEXT")) {
+                              tS = sc->vmaddr + slide;
+                              tE = tS + sc->vmsize;
+                          } else if (sc->vmsize && !strncmp(sc->segname, "__DATA", 6) &&
+                                     (sc->initprot & VM_PROT_READ) && gSegCount < MAXSEG - 1) {
+                              gSegs[gSegCount].s = sc->vmaddr + slide;
+                              gSegs[gSegCount].e = gSegs[gSegCount].s + sc->vmsize;
+                              gSegCount++;
                           }
                       }
                       cmd += lc->cmdsize;
                   }
-                  if (tot > bestSize) { bestSize = tot; bestT = tS; bestTE = tE; }
-                  gImgCount++;
+                  sort_range(from, gSegCount);
+                  if (tS && best[b].size > bestTot) { bestTot = best[b].size; bestT = tS; bestTE = tE; }
               }
+
               if (!gSegCount || !bestT) return false;
-              sort_segs();
               gSegs[gSegCount].s = bestT;
               gSegs[gSegCount].e = bestTE;
               gSegCount++;
               gTextStart = bestT;
               gTextEnd = bestTE;
+              gTopData = bestTot;
               g_MemInit = true;
               return true;
           }
@@ -153,7 +193,7 @@ jobs:
               if (!gNames || idx < 0) return nullptr;
               int32_t block = idx >> 16, off = idx & 0xFFFF;
               uint64_t blk = r<uint64_t>((uint64_t)gNames + 0x10 + block * 8);
-              if (!blk) return nullptr;
+              if (blk < 0x10000) return nullptr;
               uint16_t hdr = r<uint16_t>(blk + off);
               if (hdr & 1) return nullptr;
               int len = hdr >> 1;
@@ -170,66 +210,71 @@ jobs:
               if (cb < 1 || cb > 8192) return false;
               if (cur < 8 || cur > 0x200000) return false;
               if (r<uint64_t>(pool + 0x10) != entry) return false;
-              if (!r<uint64_t>(pool + 0x18)) return false;
+              if (r<uint64_t>(pool + 0x18) < 0x10000) return false;
               return true;
           }
 
           static bool NamesSane(void) {
               const char *n0 = NameEntry(0);
               if (!n0 || strcmp(n0, "None")) return false;
-              int good = 0;
-              for (int32_t i = 1; i < 12; i++) {
+              int prop = 0;
+              for (int32_t i = 1; i <= 12; i++) {
                   const char *s = NameEntry(i);
-                  if (s && s[0] >= 32 && s[0] <= 126) good++;
+                  if (s && strstr(s, "Property")) prop++;
               }
-              return good >= 2;
+              return prop >= 2;
+          }
+
+          static bool FindNamesInSeg(uint64_t s, uint64_t e, uint8_t *buf, time_t deadline) {
+              const size_t CH = STEP + OVER;
+              uint64_t ents[8];
+              int ec = 0;
+              static const uint8_t pat[7] = { 0x08, 0x00, 'N', 'o', 'n', 'e', 0x00 };
+
+              for (uint64_t a = s; a < e && ec < 8; a += STEP) {
+                  if (time(NULL) > deadline) break;
+                  size_t len = (size_t)((e - a) < CH ? (e - a) : CH);
+                  if (len < 8) break;
+                  read_soft(a, buf, len);
+                  uint8_t *p = buf, *end = buf + len - 7;
+                  while (p < end && ec < 8) {
+                      uint8_t *hit = (uint8_t *)memchr(p, 0x08, (size_t)(end - p));
+                      if (!hit) break;
+                      if (!memcmp(hit, pat, 7)) ents[ec++] = a + (uint64_t)(hit - buf);
+                      p = hit + 1;
+                  }
+              }
+              if (!ec) return false;
+
+              for (uint64_t a = s; a < e; a += STEP) {
+                  if (time(NULL) > deadline) break;
+                  size_t len = (size_t)((e - a) < CH ? (e - a) : CH);
+                  if (len < 8) break;
+                  read_soft(a, buf, len);
+                  size_t lim = len & ~(size_t)7;
+                  for (size_t o = 0; o + 8 <= lim; o += 8) {
+                      uint64_t v = *(uint64_t *)(buf + o);
+                      for (int k = 0; k < ec; k++) {
+                          if (v != ents[k]) continue;
+                          uint64_t pool = a + o - 0x10;
+                          if (!PoolValid(pool, ents[k])) continue;
+                          gNames = (uint8_t *)pool;
+                          if (NamesSane()) return true;
+                          gNames = nullptr;
+                      }
+                  }
+              }
+              return false;
           }
 
           static bool FindNamesAnchor(void) {
-              static const uint8_t pat[7] = { 0x08, 0x00, 'N', 'o', 'n', 'e', 0x00 };
               const size_t CH = STEP + OVER;
               uint8_t *buf = (uint8_t *)malloc(CH);
               if (!buf) return false;
-              uint64_t ents[8];
-              int ec = 0;
               time_t t0 = time(NULL);
-
-              for (int i = 0; i < gSegCount && ec < 8; i++) {
-                  for (uint64_t a = gSegs[i].s; a < gSegs[i].e; a += STEP) {
-                      if (time(NULL) - t0 > 120) break;
-                      size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
-                      if (len < 8) break;
-                      read_soft(a, buf, len);
-                      uint8_t *p = buf, *end = buf + len - 7;
-                      while (p < end && ec < 8) {
-                          uint8_t *hit = (uint8_t *)memchr(p, 0x08, (size_t)(end - p));
-                          if (!hit) break;
-                          if (!memcmp(hit, pat, 7)) ents[ec++] = a + (uint64_t)(hit - buf);
-                          p = hit + 1;
-                      }
-                  }
-              }
-              if (!ec) { free(buf); return false; }
-
               for (int i = 0; i < gSegCount; i++) {
-                  for (uint64_t a = gSegs[i].s; a < gSegs[i].e; a += STEP) {
-                      if (time(NULL) - t0 > 300) break;
-                      size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
-                      if (len < 8) break;
-                      read_soft(a, buf, len);
-                      size_t lim = len & ~(size_t)7;
-                      for (size_t o = 0; o + 8 <= lim; o += 8) {
-                          uint64_t v = *(uint64_t *)(buf + o);
-                          for (int k = 0; k < ec; k++) {
-                              if (v != ents[k]) continue;
-                              uint64_t pool = a + o - 0x10;
-                              if (!PoolValid(pool, ents[k])) continue;
-                              gNames = (uint8_t *)pool;
-                              if (NamesSane()) { free(buf); return true; }
-                              gNames = nullptr;
-                          }
-                      }
-                  }
+                  if (time(NULL) - t0 > 200) break;
+                  if (FindNamesInSeg(gSegs[i].s, gSegs[i].e, buf, t0 + 200)) { free(buf); return true; }
               }
               free(buf);
               return false;
@@ -242,7 +287,7 @@ jobs:
               time_t t0 = time(NULL);
               for (int i = 0; i < gSegCount; i++) {
                   for (uint64_t a = gSegs[i].s; a < gSegs[i].e; a += STEP) {
-                      if (time(NULL) - t0 > 120) { free(buf); return false; }
+                      if (time(NULL) - t0 > 150) { free(buf); return false; }
                       size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
                       if (len < 0x80) break;
                       read_soft(a, buf, len);
@@ -268,11 +313,11 @@ jobs:
 
           static bool ChunkOk(uint64_t chunks, int32_t chunk) {
               uint64_t c = r<uint64_t>(chunks + chunk * 8);
-              if (!c) return false;
+              if (c < 0x10000) return false;
               uint64_t obj = r<uint64_t>(c);
-              if (!obj) return false;
+              if (obj < 0x10000) return false;
               uint64_t cls = r<uint64_t>(obj + 0x10);
-              if (!cls) return false;
+              if (cls < 0x10000) return false;
               const char *cn = NameEntry(r<int32_t>(cls + 0x18));
               if (!cn || cn[0] < 32 || cn[0] > 126) return false;
               const char *on = NameEntry(r<int32_t>(obj + 0x18));
@@ -286,7 +331,7 @@ jobs:
               time_t t0 = time(NULL);
               for (int i = 0; i < gSegCount; i++) {
                   for (uint64_t a = gSegs[i].s; a < gSegs[i].e; a += STEP) {
-                      if (time(NULL) - t0 > 90) { free(buf); return false; }
+                      if (time(NULL) - t0 > 120) { free(buf); return false; }
                       size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
                       if (len < 0x20) break;
                       read_soft(a, buf, len);
@@ -295,7 +340,7 @@ jobs:
                           int32_t maxe = *(int32_t *)(buf + o + 8);
                           int32_t nume = *(int32_t *)(buf + o + 0xC);
                           int32_t maxc = *(int32_t *)(buf + o + 0x10);
-                          if (!chunks || maxe < 0x10000 || nume < 0x8000 || nume > maxe) continue;
+                          if (chunks < 0x10000 || maxe < 0x10000 || nume < 0x8000 || nume > maxe) continue;
                           if (maxc < 2 || maxc > 0x20000) continue;
                           if (!ChunkOk(chunks, 0)) continue;
                           if (!ChunkOk(chunks, maxc / 2)) continue;
@@ -319,8 +364,9 @@ jobs:
                   if (!FindNamesAnchor()) {
                       strcpy(g_Status, "names2");
                       if (!FindNamesStruct()) {
-                          char b[64];
-                          snprintf(b, sizeof(b), "names fail r%d s%d i%d", g_ReadFails, gSegCount, gImgCount);
+                          char b[80];
+                          snprintf(b, sizeof(b), "names fail r%d s%d i%d t%llu",
+                                   g_ReadFails, gSegCount, gImgCount, (unsigned long long)(gTopData / 0x100000));
                           strcpy(g_Status, b);
                           return false;
                       }
@@ -339,7 +385,7 @@ jobs:
           static uint64_t sdk_object_at(int32_t idx) {
               if (!gChunks || idx < 0 || idx >= gNum) return 0;
               uint64_t chunk = r<uint64_t>((uint64_t)gChunks + (idx >> 12) * 8);
-              if (!chunk) return 0;
+              if (chunk < 0x10000) return 0;
               return r<uint64_t>(chunk + (idx & 0xFFF) * 0x10);
           }
           static int32_t sdk_count(void) { return gNum; }
@@ -372,7 +418,7 @@ jobs:
                   uint64_t p = r<uint64_t>(obj + o);
                   if (p < 0x10000) continue;
                   uint64_t c = r<uint64_t>(p + 0x10);
-                  if (!c) continue;
+                  if (c < 0x10000) continue;
                   const char *n = NameEntry(r<int32_t>(c + 0x18));
                   if (n && strstr(n, clsContains)) return (int32_t)o;
               }
@@ -425,9 +471,9 @@ jobs:
           static uint64_t ReadArrayFirst(uint64_t holder, int32_t off, const char *clsContains) {
               uint64_t data = r<uint64_t>(holder + off);
               int32_t num = r<int32_t>(holder + off + 8);
-              if (!data || num < 1 || num > 64) return 0;
+              if (data < 0x10000 || num < 1 || num > 64) return 0;
               uint64_t first = r<uint64_t>(data);
-              if (!first) return 0;
+              if (first < 0x10000) return 0;
               if (!sdk_class_contains(first, clsContains)) return 0;
               return first;
           }
@@ -645,11 +691,11 @@ jobs:
               if (!gs || off_GSPlayers < 0 || off_PSPawn < 0) return;
               uint64_t data = r<uint64_t>(gs + off_GSPlayers);
               int32_t num = r<int32_t>(gs + off_GSPlayers + 8);
-              if (!data || num < 1 || num > 64) return;
+              if (data < 0x10000 || num < 1 || num > 64) return;
               uint64_t local = G_LocalPawn();
               for (int i = 0; i < num; i++) {
                   uint64_t ps = r<uint64_t>(data + i * 8);
-                  if (!ps) continue;
+                  if (ps < 0x10000) continue;
                   uint64_t pawn = r<uint64_t>(ps + off_PSPawn);
                   if (!ValidPawn(pawn, local)) continue;
                   if (*count < 64) out[(*count)++] = pawn;
