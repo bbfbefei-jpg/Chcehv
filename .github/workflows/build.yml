@@ -250,7 +250,7 @@ jobs:
                   vm_region_submap_info_data_64_t info;
                   mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
                   natural_t depth = 0;
-                  kern_return_t kr = vm_region_recurse_64(gTask, &a, &size, &depth, &info, &cnt);
+                  kern_return_t kr = vm_region_recurse_64(gTask, &a, &size, &depth, (vm_region_recurse_info_t) &info, &cnt);
                   if (kr != KERN_SUCCESS || !size) break;
                   bool rw = (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE);
                   bool inSeg = false;
