@@ -490,7 +490,7 @@ jobs:
           }
 
           static bool TryObjects(uint64_t ch,int32_t ne,int32_t mc){
-            if(ch<0x10000||(ch&7)||ne<0x10000||ne>0x8000000||mc<2||mc>0x4000) return false;
+            if(ch<0x10000||(ch&7)||ne<0x8000||ne>0x8000000||mc<2||mc>0x4000) return false;
             if((int64_t)mc*0x10000<(int64_t)ne) return false;
             uint64_t c0=r<uint64_t>(ch);
             if(c0<0x10000||(c0&7)) return false;
@@ -505,13 +505,14 @@ jobs:
             int32_t last=(ne-1)>>16;
             if(last>1){
               uint64_t cl=r<uint64_t>(ch+(uint64_t)last*8);
-              if(cl<0x10000||strideScore(cl,bs,8)<2) return false;
+              if(cl<0x10000||strideScore(cl,bs,4)<1) return false;
             }
             gChunks=(void**)ch; gNum=ne; gStride=bs;
             return true;
           }
 
-          static const int OBJ_CB[4][3]={{0x10,0x24,0x20},{0x18,0x24,0x20},{0x10,0x1C,0x20},{0,0x14,0x10}};
+          /* FIX: poprawne pola FUObjectArray: Objects 0x10, Num 0x1C, MaxChunks 0x20 */
+          static const int OBJ_CB[4][3]={{0x10,0x1C,0x20},{0x10,0x1C,0x24},{0x18,0x1C,0x20},{0x10,0x24,0x20}};
           static int g_ObjLayout=0;
 
           static bool TryLayout(int L){
@@ -576,14 +577,23 @@ jobs:
             return h;
           }
 
+          /* FIX: awaryjnie bierzemy najlepszy uklad zamiast wielominutowego skanu */
           static bool ObjectsFromSym(void){
-            for(int t=0;t<4&&!gChunks;t++){
+            int bestL=-1, bestH=-1;
+            void **bc=nullptr; int32_t bn=0; int bs=0x10;
+            for(int t=0;t<4;t++){
               int L=(g_ObjLayout+t)&3;
               if(!TryLayout(L)) continue;
               int h=quickHits();
               ezlog("layout %d n=%d stride=0x%X hits=%d",L,gNum,gStride,h);
               if(h>=3){ g_ObjLayout=L; return true; }
+              if(h>bestH){ bestH=h; bestL=L; bc=gChunks; bn=gNum; bs=gStride; }
               gChunks=0; gStride=0x10;
+            }
+            if(bestL>=0&&bestH>=1){
+              gChunks=bc; gNum=bn; gStride=bs; g_ObjLayout=bestL;
+              ezlog("layout awaryjny %d hits=%d",bestL,bestH);
+              return true;
             }
             return false;
           }
@@ -592,6 +602,7 @@ jobs:
             const size_t CH=2<<20;
             uint8_t *b=(uint8_t*)malloc(CH+64);
             if(!b) return false;
+            size_t done=0;
             for(int p=0;p<2;p++){
               buildOrder(p?SK_HEAP:SK_IMAGE,0,0xFFFFFFFFULL);
               for(int k=0;k<g_OrderN;k++){
@@ -600,6 +611,12 @@ jobs:
                   if(time(NULL)>dl){ free(b); return false; }
                   size_t l=(size_t)((gSegs[i].e-a)<CH?(gSegs[i].e-a):CH);
                   if(l<0x40) break;
+                  done+=l;
+                  if((done&0x7FFFFF)<CH){
+                    char st[64];
+                    snprintf(st,sizeof(st),"skan obiektow %zu MB",done>>20);
+                    strcpy(g_Status,st);
+                  }
                   read_soft(a,b,l);
                   size_t lm=l&~(size_t)7;
                   for(size_t o=0;o+0x30<=lm;o+=8){
@@ -666,11 +683,11 @@ jobs:
               }
               ezlog("names OK");
             }
-            strcpy(g_Status,"GObjects");
+            strcpy(g_Status,"GObjects: uklad");
             if(!gChunks&&!ObjectsFromSym()){
-              if(!FindObjectsGlobal(time(NULL)+320)||quickHits()<3){
+              if(!FindObjectsGlobal(time(NULL)+100)||quickHits()<2){
                 gChunks=0; gStride=0x10;
-                if(!FindObjectsChunks(time(NULL)+520)||quickHits()<3){ gChunks=0; gStride=0x10; ezlog("objects FAIL t=%d",g_ObjTries); return false; }
+                if(!FindObjectsChunks(time(NULL)+200)||quickHits()<2){ gChunks=0; gStride=0x10; ezlog("objects FAIL t=%d",g_ObjTries); return false; }
               }
             }
             ezlog("objects OK n=%d stride=0x%X",gNum,gStride);
@@ -802,7 +819,6 @@ jobs:
             return c;
           }
 
-          /* FIX: trzy niezalezne drogi do PC */
           static void pickPC(void){
             for(int i=0;i<g_Idx.lpn&&!g_PC;i++) PCFromLP(g_Idx.lp[i]);
             if(g_PC) return;
@@ -867,7 +883,7 @@ jobs:
             if(!g_PC){
               g_Fails++;
               char dg[96];
-              snprintf(dg,sizeof(dg),"lobby? brak PC lp=%d pc=%d gi=%d w=%d",
+              snprintf(dg,sizeof(dg),"brak PC lp=%d pc=%d gi=%d w=%d",
                        g_Idx.lpn,g_Idx.pcn,g_Idx.gin,g_Idx.won);
               if(g_Idx.gin==0&&g_Idx.won==0){
                 g_ObjLayout=(g_ObjLayout+1)&3;
@@ -1185,7 +1201,6 @@ jobs:
             v.frame=f;
           }
 
-          /* FIX: przewijanie tylko do widocznej czesci panelu */
           static void layoutScroll(void){
             if(!g_Panel||!g_Scroll) return;
             CGFloat w=g_Panel.bounds.size.width;
@@ -1288,7 +1303,7 @@ jobs:
             [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
             UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,6,pw-60,20)];
-            t.text=@"EZFN 12.61.0 fix5";
+            t.text=@"EZFN 12.61.0 fix6";
             t.textColor=UIColor.whiteColor;
             t.font=[UIFont boldSystemFontOfSize:15];
             t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
