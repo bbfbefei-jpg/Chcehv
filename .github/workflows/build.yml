@@ -62,16 +62,19 @@ jobs:
           static vm_map_t gTask = MACH_PORT_NULL;
           static bool g_MemInit = false;
 
-          #define MAXSEG 8192
+          #define MAXSEG 16384
           #define MAXIMG 48
-          #define SCAN_BUDGET (12000ULL << 20)
+          #define SCAN_BUDGET (16000ULL << 20)
           struct Seg { uint64_t s, e; };
           static Seg gSegs[MAXSEG];
           static uint8_t gSegKind[MAXSEG];
           static int gSegCount = 0;
+          static int g_HeapCount = 0;
+          static int g_ImgCount2 = 0;
           static int gImgCount = 0;
           static int gEngineImgs = 0;
           static uint64_t gScanned = 0;
+          static uint64_t g_HeapMin = 0, g_HeapMax = 0;
 
           static bool mem_read(uint64_t addr, void *out, size_t len) {
               if (!addr || !out || !len) return false;
@@ -111,6 +114,13 @@ jobs:
               gSegs[gSegCount].e = e;
               gSegKind[gSegCount] = kind;
               gSegCount++;
+              if (kind == SK_HEAP) {
+                  g_HeapCount++;
+                  if (!g_HeapMin || s < g_HeapMin) g_HeapMin = s;
+                  if (e > g_HeapMax) g_HeapMax = e;
+              } else {
+                  g_ImgCount2++;
+              }
               return true;
           }
 
@@ -149,7 +159,7 @@ jobs:
           static void collect_heap(void) {
               vm_address_t a = 0x10000;
               int guard = 0;
-              while (a < 0x10000000000ULL && gSegCount < MAXSEG - 16 && guard < 400000) {
+              while (a < 0x10000000000ULL && gSegCount < MAXSEG - 16 && guard < 800000) {
                   guard++;
                   vm_size_t size = 0;
                   vm_region_submap_info_data_64_t info;
@@ -158,7 +168,7 @@ jobs:
                   kern_return_t kr = vm_region_recurse_64(gTask, &a, &size, &depth, (vm_region_recurse_info_t)&info, &cnt);
                   if (kr != KERN_SUCCESS || !size) break;
                   bool rw = (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE);
-                  if (rw && !info.is_submap && size >= 0x8000 && size <= 0x80000000ULL)
+                  if (rw && !info.is_submap && size >= 0x4000 && size <= 0xC0000000ULL)
                       add_seg(a, a + size, SK_HEAP);
                   a += size;
               }
@@ -287,12 +297,63 @@ jobs:
               return false;
           }
 
-          /* ---------- kotwice: bez wymaganego wyrownania ---------- */
           static const uint8_t AP_NONE[7]   = { 0x08, 0x00, 'N', 'o', 'n', 'e', 0x00 };
           static const uint8_t AP_NONEW[10] = { 0x09, 0x00, 'N', 0x00, 'o', 0x00, 'n', 0x00, 'e', 0x00 };
           static const uint8_t AP_BYTE[15]  = { 0x18, 0x00, 'B', 'y', 't', 'e', 'P', 'r', 'o', 'p', 'e', 'r', 't', 'y', 0x00 };
 
-          static uint64_t g_Anch[MAXSEG > 0 ? 96 : 96];
+          static bool InHeap(uint64_t v) { return v >= g_HeapMin && v < g_HeapMax; }
+
+          /* ---------- 1) szukanie tablicy Blocks po ciagach wskaznikow w danych obrazu ---------- */
+          static bool NamesByRuns(time_t deadline) {
+              const size_t CH = 2 << 20;
+              uint8_t *buf = (uint8_t *)malloc(CH + 64);
+              if (!buf) return false;
+              uint64_t runs[1024];
+              int runN = 0;
+              int streak = 0;
+              int lastSeg = -1;
+
+              for (int i = 0; i < gSegCount && runN < 1024; i++) {
+                  if (gSegKind[i] != SK_IMAGE) continue;
+                  for (uint64_t a = gSegs[i].s; a + 0x40 < gSegs[i].e; a += CH) {
+                      if (time(NULL) > deadline) break;
+                      size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
+                      if (len < 0x40) break;
+                      read_soft(a, buf, len);
+                      size_t lim = len & ~(size_t)7;
+                      for (size_t o = 0; o + 8 <= lim; o += 8) {
+                          uint64_t v = *(uint64_t *)(buf + o);
+                          bool good = (v & 1) == 0 && InHeap(v);
+                          if (good) {
+                              if (streak == 0 && lastSeg != i) { }
+                              streak++;
+                              if (streak == 8 && runN < 1024) runs[runN++] = a + o - 7 * 8;
+                          } else {
+                              streak = 0;
+                          }
+                      }
+                      lastSeg = i;
+                  }
+              }
+              if (!runN) { free(buf); return false; }
+
+              for (int i = 0; i < runN; i++) {
+                  for (int k = 0; k < 64; k++) {
+                      uint64_t slot = runs[i] + (uint64_t)k * 8;
+                      uint64_t target = r<uint64_t>(slot);
+                      if (!InHeap(target)) continue;
+                      uint8_t t[8];
+                      if (!mem_read(target, t, 8)) continue;
+                      if (memcmp(t, AP_NONE, 7) && memcmp(t, AP_NONEW, 9)) continue;
+                      if (TrySlot(slot)) { free(buf); return true; }
+                  }
+              }
+              free(buf);
+              return false;
+          }
+
+          /* ---------- 2) awaryjny skan heapu ---------- */
+          static uint64_t g_Anch[96];
           static int g_AnchorStrong = 0, g_AnchorWeak = 0;
 
           static void pushAnchor(uint64_t a, bool strong) {
@@ -331,7 +392,6 @@ jobs:
               free(buf);
           }
 
-          /* ---------- tablica haszujaca kandydatow ---------- */
           #define HSZ 256
           static uint64_t hKey[HSZ];
           static uint8_t hUsed[HSZ];
@@ -367,7 +427,7 @@ jobs:
                       size_t lim = len & ~(size_t)7;
                       for (size_t o = 0; o + 8 <= lim; o += 8) {
                           uint64_t v = *(uint64_t *)(buf + o);
-                          if (v < 0x10000) continue;
+                          if (!InHeap(v)) continue;
                           if (!hHas(v)) continue;
                           if (TrySlot(a + o)) return true;
                       }
@@ -385,27 +445,30 @@ jobs:
               strcpy(g_Status, "sym");
               if (NamesFromSym()) { free(buf); return true; }
 
+              strcpy(g_Status, "runs");
+              if (NamesByRuns(t0 + 200)) { free(buf); return true; }
+
               g_AnchorStrong = 0;
               g_AnchorWeak = 0;
               strcpy(g_Status, "names");
-              FindAnchors(t0 + 260);
+              FindAnchors(t0 + 420);
 
               char b[64];
-              snprintf(b, sizeof(b), "names s%d w%d", g_AnchorStrong, g_AnchorWeak);
+              snprintf(b, sizeof(b), "names a%d/%d", g_AnchorStrong, g_AnchorWeak);
               strcpy(g_Status, b);
               if (!g_AnchorStrong && !g_AnchorWeak) { free(buf); return false; }
 
               bool ok = false;
               if (g_AnchorStrong) {
                   hBuild(g_AnchorStrong);
-                  ok = ScanSlots(SK_IMAGE, buf, t0 + 330);
-                  if (!ok) ok = ScanSlots(-1, buf, t0 + 430);
+                  ok = ScanSlots(SK_IMAGE, buf, t0 + 500);
+                  if (!ok) ok = ScanSlots(-1, buf, t0 + 600);
               }
               if (!ok && g_AnchorWeak) {
                   memmove(g_Anch, g_Anch + 48, sizeof(uint64_t) * (size_t)g_AnchorWeak);
                   hBuild(g_AnchorWeak);
-                  ok = ScanSlots(SK_IMAGE, buf, t0 + 500);
-                  if (!ok) ok = ScanSlots(-1, buf, t0 + 600);
+                  ok = ScanSlots(SK_IMAGE, buf, t0 + 660);
+                  if (!ok) ok = ScanSlots(-1, buf, t0 + 760);
               }
               free(buf);
               return ok;
@@ -495,21 +558,21 @@ jobs:
           static bool sdk_init(void) {
               if (gChunks && gNames) return true;
               g_ReadFails = 0;
-              if (!gNames) {
-                  if (!FindNames()) {
-                      char b[96];
-                      snprintf(b, sizeof(b), "names fail r%d s%d a%d/%d",
-                               g_ReadFails, gSegCount, g_AnchorStrong, g_AnchorWeak);
-                      strcpy(g_Status, b);
-                      return false;
-                  }
-              }
               strcpy(g_Status, "objects");
               if (!gChunks && !ObjectsFromSym() && !FindObjects()) {
                   char b[64];
                   snprintf(b, sizeof(b), "obj fail r%d n%d", g_ReadFails, gNum);
                   strcpy(g_Status, b);
                   return false;
+              }
+              if (!gNames) {
+                  if (!FindNames()) {
+                      char b[96];
+                      snprintf(b, sizeof(b), "names fail r%d s%d h%d a%d/%d",
+                               g_ReadFails, gSegCount, g_HeapCount, g_AnchorStrong, g_AnchorWeak);
+                      strcpy(g_Status, b);
+                      return false;
+                  }
               }
               return true;
           }
