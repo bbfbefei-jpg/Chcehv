@@ -281,8 +281,6 @@ jobs:
           static void **gChunks = nullptr;
           static int32_t gNum = 0;
 
-          /* Naglowek FNameEntry: bit0 = bIsWide, dlugosc = h >> g_LenShift.
-             Na czesci buildow dlugosc jest w bitach 6+ (ProbeHash), na innych od bitu 1. */
           static inline int lenOf(uint16_t h, int ls) {
               if (h & 1) return -1;
               int len = h >> ls;
@@ -366,7 +364,6 @@ jobs:
               }
           }
 
-          /* rosnaco po adresie; opcjonalnie tylko segmenty w zakresie rozmiaru */
           static void buildOrder(int kindFilter, uint64_t minSize, uint64_t maxSize) {
               g_OrderN = 0;
               for (int i = 0; i < gSegCount && g_OrderN < MAXSEG; i++) {
@@ -377,7 +374,6 @@ jobs:
               }
           }
 
-          /* Sprawdza, czy pod adresem jest wpis "None" (dowolny wariant naglowka) */
           static bool IsNoneEntry(uint64_t t) {
               uint8_t b[8];
               if (!mem_read(t, b, 8)) return false;
@@ -386,7 +382,6 @@ jobs:
               return !memcmp(b + 2, "None", 4);
           }
 
-          /* Kotwica = adres wpisu "None"; mocna, gdy nastepny wpis to "ByteProperty" */
           static void ScanForAnchors(int kindFilter, time_t deadline) {
               const size_t CH = 4 << 20;
               uint8_t *buf = (uint8_t *)malloc(CH + 64);
@@ -451,7 +446,6 @@ jobs:
               return false;
           }
 
-          /* Bezposrednio: slot, ktory wskazuje na wpis "None" - bez kotwic */
           static bool DirectSlots(int kindFilter, time_t deadline) {
               const size_t CH = 2 << 20;
               uint8_t *buf = (uint8_t *)malloc(CH + 64);
@@ -554,7 +548,6 @@ jobs:
               g_AnchorWeak = 0;
               g_RunTests = 0;
 
-              /* 1) bezposrednio po wskaznikach w __DATA - najtansze i najpewniejsze */
               strcpy(g_Status, "direct");
               if (DirectSlots(SK_IMAGE, t0 + 40)) return true;
 
@@ -1190,8 +1183,36 @@ jobs:
 
           static PassWindow *g_Win;
           static UIView *g_Panel;
+          static UIView *g_Header;
           static UILabel *g_StatusLabel;
           static CADisplayLink *g_Link;
+
+          /* trzyma widok w granicach ekranu */
+          static void ClampView(UIView *v) {
+              UIView *p = v.superview;
+              if (!p) return;
+              CGRect b = p.bounds;
+              CGRect f = v.frame;
+              if (f.size.width > b.size.width) f.size.width = b.size.width;
+              if (f.size.height > b.size.height) f.size.height = b.size.height;
+              if (f.origin.x < 0) f.origin.x = 0;
+              if (f.origin.y < 0) f.origin.y = 0;
+              if (f.origin.x + f.size.width > b.size.width) f.origin.x = b.size.width - f.size.width;
+              if (f.origin.y + f.size.height > b.size.height) f.origin.y = b.size.height - f.size.height;
+              v.frame = f;
+          }
+
+          static void SavePos(NSString *key, UIView *v) {
+              [[NSUserDefaults standardUserDefaults] setObject:NSStringFromCGPoint(v.frame.origin) forKey:key];
+          }
+          static void LoadPos(NSString *key, UIView *v) {
+              NSString *s = [[NSUserDefaults standardUserDefaults] objectForKey:key];
+              if (!s) return;
+              CGPoint p = CGPointFromString(s);
+              CGRect f = v.frame;
+              f.origin = p;
+              v.frame = f;
+          }
 
           @implementation EzMenu
 
@@ -1228,28 +1249,56 @@ jobs:
               [fab setTitle:@"EZ" forState:UIControlStateNormal];
               fab.titleLabel.font = [UIFont boldSystemFontOfSize:15];
               [fab addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
-              [fab addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+              UIPanGestureRecognizer *fabPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragFab:)];
+              [fab addGestureRecognizer:fabPan];
               [root addSubview:fab];
+              LoadPos(@"ez.fab", fab);
+              ClampView(fab);
 
-              g_Panel = [[UIView alloc] initWithFrame:CGRectMake(20, 180, 262, 420)];
+              g_Panel = [[UIView alloc] initWithFrame:CGRectMake(20, 180, 262, 448)];
               g_Panel.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.93];
               g_Panel.layer.cornerRadius = 12;
+              g_Panel.clipsToBounds = YES;
               g_Panel.hidden = YES;
               [root addSubview:g_Panel];
+              LoadPos(@"ez.panel", g_Panel);
+              ClampView(g_Panel);
 
-              UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, 238, 22)];
+              /* pasek do przesuwania panelu */
+              g_Header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 262, 44)];
+              g_Header.backgroundColor = [UIColor colorWithWhite:0.12 alpha:1.0];
+              g_Header.userInteractionEnabled = YES;
+              [g_Panel addSubview:g_Header];
+              UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)];
+              [g_Header addGestureRecognizer:pan];
+
+              UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(12, 6, 190, 22)];
               t.text = @"EZFN 12.61.0";
               t.textColor = UIColor.whiteColor;
               t.font = [UIFont boldSystemFontOfSize:15];
-              [g_Panel addSubview:t];
+              [g_Header addSubview:t];
 
-              g_StatusLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 30, 238, 16)];
+              UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(12, 26, 190, 14)];
+              hint.text = @"przeciągnij za ten pasek";
+              hint.textColor = UIColor.grayColor;
+              hint.font = [UIFont systemFontOfSize:9];
+              [g_Header addSubview:hint];
+
+              UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+              close.frame = CGRectMake(222, 6, 30, 30);
+              [close setTitle:@"X" forState:UIControlStateNormal];
+              [close setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+              close.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+              [close addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
+              [g_Header addSubview:close];
+
+              g_StatusLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 50, 238, 14)];
               g_StatusLabel.text = @"resolving...";
               g_StatusLabel.textColor = UIColor.systemYellowColor;
               g_StatusLabel.font = [UIFont systemFontOfSize:10];
               [g_Panel addSubview:g_StatusLabel];
 
-              CGFloat y = 52;
+              CGFloat y = 70;
               [self row:@"ESP" tag:0 bind:&g_Cfg.esp y:&y];
               [self row:@"Box" tag:1 bind:&g_Cfg.box y:&y];
               [self row:@"Nick" tag:2 bind:&g_Cfg.name y:&y];
@@ -1330,12 +1379,35 @@ jobs:
               dispatch_async(dispatch_get_global_queue(0, 0), ^{ game_resolve(); });
           }
           + (void)toggle { g_Panel.hidden = !g_Panel.hidden; }
-          + (void)drag:(UIPanGestureRecognizer *)g {
+
+          + (void)dragFab:(UIPanGestureRecognizer *)g {
               UIView *v = g.view;
               CGPoint t = [g translationInView:v.superview];
-              v.center = CGPointMake(v.center.x + t.x, v.center.y + t.y);
+              CGRect f = v.frame;
+              f.origin.x += t.x;
+              f.origin.y += t.y;
+              v.frame = f;
               [g setTranslation:CGPointZero inView:v.superview];
+              if (g.state == UIGestureRecognizerStateEnded) {
+                  ClampView(v);
+                  SavePos(@"ez.fab", v);
+              }
           }
+
+          + (void)dragPanel:(UIPanGestureRecognizer *)g {
+              if (!g_Panel.superview) return;
+              CGPoint t = [g translationInView:g_Panel.superview];
+              CGRect f = g_Panel.frame;
+              f.origin.x += t.x;
+              f.origin.y += t.y;
+              g_Panel.frame = f;
+              [g setTranslation:CGPointZero inView:g_Panel.superview];
+              if (g.state == UIGestureRecognizerStateEnded) {
+                  ClampView(g_Panel);
+                  SavePos(@"ez.panel", g_Panel);
+              }
+          }
+
           + (void)tick {
               if (g_Ready) Feat_Tick();
               g_StatusLabel.text = @(g_Status);
