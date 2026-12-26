@@ -44,7 +44,7 @@ jobs:
 
           struct Cfg {
               bool esp = false, box = true, name = true, dist = true;
-              bool aim = false, magic = false;
+              bool aim = false;
               float fov = 45.0f, smooth = 4.0f;
               int hitbox = 0;
           };
@@ -54,17 +54,15 @@ jobs:
 
           static bool g_Ready = false;
           static bool g_Resolving = false;
-          static bool g_HookOk = false;
           static char g_Status[128] = "init";
           static int g_ReadFails = 0;
 
           static vm_map_t gTask = MACH_PORT_NULL;
-          static uint64_t gTextStart = 0, gTextEnd = 0;
           static bool g_MemInit = false;
 
           #define MAXSEG 8192
           #define MAXIMG 48
-          #define SCAN_BUDGET (6000ULL << 20)
+          #define SCAN_BUDGET (8000ULL << 20)
           struct Seg { uint64_t s, e; };
           static Seg gSegs[MAXSEG];
           static int gSegCount = 0;
@@ -112,7 +110,7 @@ jobs:
               return true;
           }
 
-          static void take_image(uint32_t i, uint64_t *tS, uint64_t *tE) {
+          static void take_image(uint32_t i) {
               const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(i);
               intptr_t slide = _dyld_get_image_vmaddr_slide(i);
               if (!hdr || hdr->magic != MH_MAGIC_64) return;
@@ -122,13 +120,8 @@ jobs:
                   if (!lc->cmdsize) break;
                   if (lc->cmd == LC_SEGMENT_64) {
                       struct segment_command_64 *sc = (struct segment_command_64 *)lc;
-                      if (!sc->vmsize) { cmd += lc->cmdsize; continue; }
-                      if (!strcmp(sc->segname, "__TEXT")) {
-                          if (!*tS) { *tS = sc->vmaddr + slide; *tE = *tS + sc->vmsize; }
-                      } else if (!strncmp(sc->segname, "__DATA", 6) &&
-                                 (sc->initprot & VM_PROT_READ) && sc->vmsize >= 0x10000) {
+                      if (sc->vmsize && !strncmp(sc->segname, "__DATA", 6) && (sc->initprot & VM_PROT_READ))
                           add_seg(sc->vmaddr + slide, sc->vmaddr + slide + sc->vmsize);
-                      }
                   }
                   cmd += lc->cmdsize;
               }
@@ -152,7 +145,7 @@ jobs:
           static void collect_heap(void) {
               vm_address_t a = 0x10000;
               int guard = 0;
-              while (a < 0x10000000000ULL && gSegCount < MAXSEG - 16 && guard < 200000) {
+              while (a < 0x10000000000ULL && gSegCount < MAXSEG - 16 && guard < 400000) {
                   guard++;
                   vm_size_t size = 0;
                   vm_region_submap_info_data_64_t info;
@@ -172,12 +165,11 @@ jobs:
               gTask = mach_task_self();
               uint32_t n = _dyld_image_count();
 
-              uint64_t tS = 0, tE = 0;
               for (uint32_t i = 0; i < n; i++) {
                   gImgCount++;
                   if (i != 0 && !name_matches(_dyld_get_image_name(i))) continue;
                   int before = gSegCount;
-                  take_image(i, &tS, &tE);
+                  take_image(i);
                   if (gSegCount > before) gEngineImgs++;
               }
 
@@ -199,15 +191,13 @@ jobs:
                   }
                   for (int b = 0; b < MAXIMG && gSegCount < MAXSEG - 32; b++) {
                       if (!best[b].size) break;
-                      take_image(best[b].idx, &tS, &tE);
+                      take_image(best[b].idx);
                   }
               }
 
               collect_heap();
 
-              if (!gSegCount || !tS) return false;
-              gTextStart = tS;
-              gTextEnd = tE;
+              if (!gSegCount) return false;
               g_MemInit = true;
               return true;
           }
@@ -254,7 +244,7 @@ jobs:
               const char *n0 = NameEntry(0);
               if (!n0 || strcmp(n0, "None")) return false;
               int prop = 0;
-              for (int32_t i = 1; i <= 12; i++) {
+              for (int32_t i = 1; i <= 14; i++) {
                   const char *s = NameEntry(i);
                   if (s && strstr(s, "Property")) prop++;
               }
@@ -293,29 +283,21 @@ jobs:
               return false;
           }
 
-          static int FindAnchors(uint64_t *ents, uint8_t *buf, time_t deadline) {
+          /* Kotwice: bloki FNameEntry sa alokowane stronicowo i zaczynaja sie od "None".
+             Sprawdzamy tylko adresy wyrownane do 0x1000 - to eliminuje 99.9% smieci. */
+          static int FindAnchors(uint64_t *ents, time_t deadline) {
               static const uint8_t pat[7] = { 0x08, 0x00, 'N', 'o', 'n', 'e', 0x00 };
-              const size_t CH = STEP + OVER;
               int ec = 0;
-              for (int i = 0; i < gSegCount && ec < 32; i++) {
-                  for (uint64_t p = gSegs[i].s; p + 0x40 < gSegs[i].e && ec < 32; p += STEP) {
-                      if (time(NULL) > deadline || gScanned > SCAN_BUDGET) return ec;
-                      size_t len = (size_t)((gSegs[i].e - p) < CH ? (gSegs[i].e - p) : CH);
-                      if (len < 8) break;
-                      read_soft(p, buf, len);
-                      gScanned += len;
-                      uint8_t *q = buf, *stop = buf + len - 7;
-                      while (q < stop && ec < 32) {
-                          uint8_t *hit = (uint8_t *)memchr(q, 0x08, (size_t)(stop - q));
-                          if (!hit) break;
-                          if (!memcmp(hit, pat, 7)) {
-                              uint64_t a = p + (uint64_t)(hit - buf);
-                              bool dup = false;
-                              for (int k = 0; k < ec; k++) if (ents[k] == a) { dup = true; break; }
-                              if (!dup) ents[ec++] = a;
-                          }
-                          q = hit + 1;
-                      }
+              for (int i = 0; i < gSegCount && ec < 48; i++) {
+                  uint64_t p = (gSegs[i].s + 0xFFF) & ~0xFFFULL;
+                  for (; p + 8 < gSegs[i].e && ec < 48; p += 0x1000) {
+                      if ((p & 0xFFFFF) == 0 && time(NULL) > deadline) return ec;
+                      uint8_t b[8];
+                      if (!mem_read(p, b, 8)) { g_ReadFails++; continue; }
+                      if (memcmp(b, pat, 7)) continue;
+                      bool dup = false;
+                      for (int k = 0; k < ec; k++) if (ents[k] == p) { dup = true; break; }
+                      if (!dup) ents[ec++] = p;
                   }
               }
               return ec;
@@ -333,67 +315,11 @@ jobs:
                       size_t lim = len & ~(size_t)7;
                       for (size_t o = 0; o + 8 <= lim; o += 8) {
                           uint64_t v = *(uint64_t *)(buf + o);
+                          if (v & 0xFFF) continue;
                           for (int k = 0; k < ec; k++) {
                               if (v != ents[k]) continue;
                               if (TryAnyLayout(a + o)) return true;
                           }
-                      }
-                  }
-              }
-              return false;
-          }
-
-          static bool FindNamesPool(uint8_t *buf, time_t deadline) {
-              static const uint8_t pat[8] = { 0x08, 0x00, 'N', 'o', 'n', 'e', 0x00, 0x00 };
-              const size_t CH = STEP + OVER;
-              for (int i = 0; i < gSegCount; i++) {
-                  for (uint64_t a = gSegs[i].s; a + 0x40 < gSegs[i].e; a += STEP) {
-                      if (time(NULL) > deadline || gScanned > SCAN_BUDGET) return false;
-                      size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
-                      if (len < 0x40) break;
-                      read_soft(a, buf, len);
-                      gScanned += len;
-                      size_t lim = len & ~(size_t)7;
-                      for (size_t o = 8; o + 0x10 < lim; o += 8) {
-                          uint64_t prev = *(uint64_t *)(buf + o - 8);
-                          uint32_t lock = (uint32_t)prev;
-                          uint32_t cb = (uint32_t)(prev >> 32);
-                          if (lock > 0x10000) continue;
-                          if (cb < 1 || cb > 1024) continue;
-                          uint64_t q = *(uint64_t *)(buf + o);
-                          if (q < 0x10000) continue;
-                          uint64_t nxt = *(uint64_t *)(buf + o + 8);
-                          if (nxt && nxt < 0x10000) continue;
-                          uint8_t ent[8] = {0};
-                          if (!mem_read(q, ent, 7)) continue;
-                          if (memcmp(ent, pat, 7)) continue;
-                          if (TryAnyLayout(a + o)) return true;
-                      }
-                  }
-              }
-              return false;
-          }
-
-          static bool FindNamesChunks(uint8_t *buf, time_t deadline) {
-              static const uint8_t pat[8] = { 0x08, 0x00, 'N', 'o', 'n', 'e', 0x00, 0x00 };
-              const size_t CH = STEP + OVER;
-              for (int i = 0; i < gSegCount; i++) {
-                  for (uint64_t a = gSegs[i].s; a + 0x40 < gSegs[i].e; a += STEP) {
-                      if (time(NULL) > deadline || gScanned > SCAN_BUDGET) return false;
-                      size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
-                      if (len < 0x40) break;
-                      read_soft(a, buf, len);
-                      gScanned += len;
-                      size_t lim = len & ~(size_t)7;
-                      for (size_t o = 0; o + 0x18 < lim; o += 8) {
-                          uint64_t c0 = *(uint64_t *)(buf + o);
-                          if (c0 < 0x10000) continue;
-                          uint64_t c1 = *(uint64_t *)(buf + o + 8);
-                          if (c1 < 0x10000) continue;
-                          uint8_t ent[8] = {0};
-                          if (!mem_read(c0, ent, 7)) continue;
-                          if (memcmp(ent, pat, 7)) continue;
-                          if (TryAnyLayout(a + o)) return true;
                       }
                   }
               }
@@ -410,16 +336,17 @@ jobs:
               strcpy(g_Status, "sym");
               if (NamesFromSym()) { free(buf); return true; }
 
-              uint64_t ents[32];
+              uint64_t ents[48];
               strcpy(g_Status, "names");
-              int ec = FindAnchors(ents, buf, t0 + 150);
+              int ec = FindAnchors(ents, t0 + 90);
+              char b[64];
+              snprintf(b, sizeof(b), "names a%d", ec);
+              strcpy(g_Status, b);
               bool ok = false;
               if (ec) {
                   strcpy(g_Status, "names2");
-                  ok = FindNamesPtrs(ents, ec, buf, t0 + 240);
+                  ok = FindNamesPtrs(ents, ec, buf, t0 + 300);
               }
-              if (!ok) { strcpy(g_Status, "names3"); ok = FindNamesPool(buf, t0 + 330); }
-              if (!ok) { strcpy(g_Status, "names4"); ok = FindNamesChunks(buf, t0 + 420); }
               free(buf);
               return ok;
           }
@@ -441,9 +368,10 @@ jobs:
               uint64_t a = (uint64_t)sym("GObjects");
               if (!a) a = (uint64_t)sym("_GObjects");
               if (!a) return false;
-              uint64_t chunks = r<uint64_t>(a);
-              int32_t nume = r<int32_t>(a + 0xC);
-              if (chunks < 0x10000 || nume < 0x1000) return false;
+              uint64_t chunks = r<uint64_t>(a + 0x18);
+              int32_t nume = r<int32_t>(a + 0x24);
+              int32_t maxc = r<int32_t>(a + 0x28);
+              if (chunks < 0x10000 || nume < 0x1000 || maxc < 2) return false;
               if (!ChunkOk(chunks, 0)) return false;
               gChunks = (void **)chunks;
               gNum = nume;
@@ -457,17 +385,19 @@ jobs:
               time_t t0 = time(NULL);
               for (int i = 0; i < gSegCount; i++) {
                   for (uint64_t a = gSegs[i].s; a + 0x40 < gSegs[i].e; a += STEP) {
-                      if (time(NULL) - t0 > 200) { free(buf); return false; }
+                      if (time(NULL) - t0 > 240) { free(buf); return false; }
                       size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
                       if (len < 0x20) break;
                       read_soft(a, buf, len);
                       for (size_t o = 0; o + 0x20 < len; o += 8) {
                           uint64_t chunks = *(uint64_t *)(buf + o);
+                          if (chunks < 0x10000) continue;
                           int32_t maxe = *(int32_t *)(buf + o + 8);
                           int32_t nume = *(int32_t *)(buf + o + 0xC);
                           int32_t maxc = *(int32_t *)(buf + o + 0x10);
-                          if (chunks < 0x10000 || maxe < 0x10000 || nume < 0x8000 || nume > maxe) continue;
-                          if (maxc < 2 || maxc > 0x20000) continue;
+                          if (maxe < 0x10000 || nume < 0x8000 || nume > maxe) continue;
+                          if (maxc < 2 || maxc > 0x40000) continue;
+                          if (chunks & 7) continue;
                           if (!ChunkOk(chunks, 0)) continue;
                           if (!ChunkOk(chunks, maxc / 2)) continue;
                           if (!ChunkOk(chunks, maxc - 1)) continue;
@@ -488,9 +418,8 @@ jobs:
               if (!gNames) {
                   if (!FindNames()) {
                       char b[96];
-                      snprintf(b, sizeof(b), "names fail r%d s%d i%d e%d b%llu",
-                               g_ReadFails, gSegCount, gImgCount, gEngineImgs,
-                               (unsigned long long)(gScanned / 0x100000));
+                      snprintf(b, sizeof(b), "names fail r%d s%d e%d",
+                               g_ReadFails, gSegCount, gEngineImgs);
                       strcpy(g_Status, b);
                       return false;
                   }
@@ -507,9 +436,9 @@ jobs:
 
           static uint64_t sdk_object_at(int32_t idx) {
               if (!gChunks || idx < 0 || idx >= gNum) return 0;
-              uint64_t chunk = r<uint64_t>((uint64_t)gChunks + (idx >> 12) * 8);
+              uint64_t chunk = r<uint64_t>((uint64_t)gChunks + (idx >> 16) * 8);
               if (chunk < 0x10000) return 0;
-              return r<uint64_t>(chunk + (idx & 0xFFF) * 0x10);
+              return r<uint64_t>(chunk + (idx & 0xFFFF) * 0x10);
           }
           static int32_t sdk_count(void) { return gNum; }
 
@@ -524,17 +453,6 @@ jobs:
           static bool sdk_class_contains(uint64_t obj, const char *sub) {
               const char *cn = sdk_class_name(obj);
               return cn && strstr(cn, sub);
-          }
-          static uint64_t FindFuncByName(const char *nm) {
-              for (int32_t i = 0; i < gNum; i++) {
-                  uint64_t o = sdk_object_at(i);
-                  if (!o) continue;
-                  const char *n = sdk_name(o);
-                  if (!n || n[0] != nm[0] || strcmp(n, nm)) continue;
-                  const char *cn = sdk_class_name(o);
-                  if (cn && !strcmp(cn, "Function")) return o;
-              }
-              return 0;
           }
           static int32_t sdk_field_of_class(uint64_t obj, const char *clsContains, uint32_t max) {
               for (uint32_t o = 0; o < max; o += 8) {
@@ -651,10 +569,6 @@ jobs:
               FVector l = G_PawnLoc(pawn);
               float h = (g_Cfg.hitbox == HB_HEAD) ? 62.0f : (g_Cfg.hitbox == HB_CHEST) ? 8.0f : -55.0f;
               return FVector(l.x, l.y, l.z + h);
-          }
-          static float G_Dist(uint64_t pawn) {
-              FVector l = G_PawnLoc(pawn);
-              return (l - g_CamLoc).len() / 100.0f;
           }
 
           static void PlayerName(uint64_t ps, char *out, size_t cap) {
@@ -851,96 +765,6 @@ jobs:
               }
           }
 
-          typedef void (*TraceFn)(uint64_t, uint64_t, uint64_t, uint64_t,
-                                  uint64_t, uint64_t, uint64_t, uint64_t);
-          static TraceFn g_OrigTrace = nullptr;
-          static FVector s_AimS, s_AimE;
-
-          static int FrameSlots(uint64_t frame, uint64_t *pS, uint64_t *pE, const FVector &cam) {
-              if (frame < 0x10000) return 0;
-              uint64_t locals = r<uint64_t>(frame + 0x28);
-              if (locals > 0x10000) {
-                  uint64_t sv = r<uint64_t>(locals + 8), ev = r<uint64_t>(locals + 16);
-                  if (sv > 0x10000 && ev > 0x10000) {
-                      FVector vs = r<FVector>(sv), ve = r<FVector>(ev);
-                      if (vs.ok() && ve.ok()) {
-                          float dse = (vs - ve).len();
-                          if (dse > 0.5f && dse < 400000.0f && (vs - cam).len() < 100000.0f) {
-                              *pS = locals + 8;
-                              *pE = locals + 16;
-                              return 1;
-                          }
-                      }
-                  }
-              }
-              for (uint32_t o = 0x10; o <= 0x68; o += 8) {
-                  uint64_t sv = r<uint64_t>(frame + o), ev = r<uint64_t>(frame + o + 8);
-                  if (sv < 0x10000 || ev < 0x10000) continue;
-                  FVector vs = r<FVector>(sv), ve = r<FVector>(ev);
-                  if (!vs.ok() || !ve.ok()) continue;
-                  float dse = (vs - ve).len();
-                  if (dse < 0.5f || dse > 400000.0f || (vs - cam).len() > 100000.0f) continue;
-                  *pS = frame + o;
-                  *pE = frame + o + 8;
-                  return 2;
-              }
-              return 0;
-          }
-
-          static void DetourTrace(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
-                                  uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) {
-              if (g_Cfg.magic && g_Target) {
-                  FVector cam;
-                  if (G_Camera(&cam, nullptr, nullptr)) {
-                      FVector t = G_AimPoint(g_Target);
-                      FVector dir = t - cam;
-                      float l = dir.len();
-                      if (l > 1.0f) {
-                          dir = dir * (1.0f / l);
-                          s_AimS = t - dir * 40.0f;
-                          s_AimE = t + dir * 40.0f;
-                          uint64_t sS = 0, sE = 0;
-                          int mode = FrameSlots(a1, &sS, &sE, cam);
-                          if (mode == 1) {
-                              w<uint64_t>(sS, (uint64_t)&s_AimS);
-                              w<uint64_t>(sE, (uint64_t)&s_AimE);
-                          } else if (mode == 2) {
-                              w<FVector>(sS, s_AimS);
-                              w<FVector>(sE, s_AimE);
-                          }
-                      }
-                  }
-              }
-              if (g_OrigTrace) g_OrigTrace(a0, a1, a2, a3, a4, a5, a6, a7);
-          }
-
-          static bool InstallHooks(void) {
-              if (g_OrigTrace) { g_HookOk = true; return true; }
-              uint64_t fn = FindFuncByName("LineTraceSingleByChannel");
-              if (!fn) fn = FindFuncByName("LineTraceSingle");
-              if (!fn) return false;
-
-              int32_t off = -1;
-              for (uint32_t o = 0x60; o < 0x180; o += 8) {
-                  uint64_t p = r<uint64_t>(fn + o);
-                  if (p > gTextStart && p < gTextEnd) { off = (int32_t)o; break; }
-              }
-              if (off < 0) {
-                  for (uint32_t o = 0x20; o < 0x300; o += 8) {
-                      uint64_t p = r<uint64_t>(fn + o);
-                      if (p > gTextStart && p < gTextEnd) { off = (int32_t)o; break; }
-                  }
-              }
-              if (off < 0) return false;
-
-              TraceFn orig = (TraceFn)r<uint64_t>(fn + off);
-              if (!orig) return false;
-              if (!w<uint64_t>(fn + off, (uint64_t)DetourTrace)) return false;
-              g_OrigTrace = orig;
-              g_HookOk = true;
-              return true;
-          }
-
           static void Feat_Tick(void) {
               if (!WorldAlive()) {
                   g_Ready = false;
@@ -1095,7 +919,7 @@ jobs:
               [fab addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
               [root addSubview:fab];
 
-              g_Panel = [[UIView alloc] initWithFrame:CGRectMake(20, 180, 262, 470)];
+              g_Panel = [[UIView alloc] initWithFrame:CGRectMake(20, 180, 262, 420)];
               g_Panel.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.93];
               g_Panel.layer.cornerRadius = 12;
               g_Panel.hidden = YES;
@@ -1119,7 +943,6 @@ jobs:
               [self row:@"Nick" tag:2 bind:&g_Cfg.name y:&y];
               [self row:@"Dystans" tag:3 bind:&g_Cfg.dist y:&y];
               [self row:@"Aimbot" tag:4 bind:&g_Cfg.aim y:&y];
-              [self row:@"Magic Bullet" tag:5 bind:&g_Cfg.magic y:&y];
 
               UISegmentedControl *hb = [[UISegmentedControl alloc] initWithItems:@[@"Glowa", @"Klatka", @"Biodro"]];
               hb.frame = CGRectMake(12, y, 238, 30);
@@ -1140,19 +963,11 @@ jobs:
               [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:YES block:^(NSTimer *tm) {
                   if (!g_Ready || !g_LocalPawn)
                       dispatch_async(dispatch_get_global_queue(0, 0), ^{ game_resolve(); });
-                  if (g_Cfg.magic && !g_HookOk)
-                      dispatch_async(dispatch_get_global_queue(0, 0), ^{ InstallHooks(); });
               }];
 
               g_Link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
               g_Link.preferredFramesPerSecond = 30;
               [g_Link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
-
-              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-                             dispatch_get_main_queue(), ^{
-                  if (g_Ready) InstallHooks();
-                  g_StatusLabel.text = @(g_Status);
-              });
           }
 
           + (void)row:(NSString *)tt tag:(NSInteger)tg bind:(bool *)b y:(CGFloat *)y {
@@ -1189,7 +1004,6 @@ jobs:
                   case 2: g_Cfg.name = s.isOn; break;
                   case 3: g_Cfg.dist = s.isOn; break;
                   case 4: g_Cfg.aim = s.isOn; break;
-                  case 5: g_Cfg.magic = s.isOn; if (s.isOn) InstallHooks(); break;
               }
           }
           + (void)sl:(UISlider *)s {
@@ -1211,9 +1025,7 @@ jobs:
           }
           + (void)tick {
               if (g_Ready) Feat_Tick();
-              NSString *st = @(g_Status);
-              if (g_Cfg.magic) st = [st stringByAppendingString:(g_HookOk ? @" | hook ok" : @" | hook -")];
-              g_StatusLabel.text = st;
+              g_StatusLabel.text = @(g_Status);
           }
 
           @end
