@@ -51,19 +51,19 @@ jobs:
             bool ok()const{return isfinite(x)&&isfinite(y)&&isfinite(z)&&len()<2e6f;}
           };
           struct FRotator { float pitch,yaw,roll; };
-          struct Cfg { bool esp=false,box=true,name=true,dist=true,aim=false; float fov=45,smooth=4,distMax=400,deadzone=.5f; int hitbox=0; };
+          struct Cfg { bool esp=true,box=true,name=true,dist=true,aim=false; float fov=45,smooth=4,distMax=400,deadzone=.5f; int hitbox=0; };
           static Cfg g_Cfg;
 
           enum { HB_HEAD=0, HB_CHEST=1, HB_PELVIS=2 };
           enum { SK_IMAGE=0, SK_HEAP=1 };
           static bool g_Ready=false, g_Resolving=false, g_MemInit=false;
-          static char g_Status[128]="init";
+          static char g_Status[128]="start";
 
           static int g_ReadFails=0, g_Fails=0, g_ObjTries=0;
           static time_t g_LastTry=0;
           static vm_map_t gTask=MACH_PORT_NULL;
           static FILE *gLog=nullptr;
-          static UIView *g_Root=nullptr, *g_Panel=nullptr, *g_Fab=nullptr, *g_Esp=nullptr;
+          static UIView *g_Root=nullptr,*g_Panel=nullptr,*g_Fab=nullptr,*g_Esp=nullptr;
           static UIScrollView *g_Scroll=nullptr;
           static UILabel *g_St=nullptr;
           static CADisplayLink *g_Link=nullptr;
@@ -120,7 +120,9 @@ jobs:
 
           static bool add_seg(uint64_t s,uint64_t e,uint8_t k){
             if(!s||e<=s||gSegCount>=MAXSEG) return false;
-            for(int i=0;i<gSegCount;i++) if(s>=gSegs[i].s&&e<=gSegs[i].e) return false;
+            /* tanie dedupe: regiony lecą rosnąco, wystarczy ogon */
+            for(int i=gSegCount-1;i>=0&&i>gSegCount-8;i--)
+              if(s>=gSegs[i].s&&e<=gSegs[i].e) return false;
             gSegs[gSegCount].s=s; gSegs[gSegCount].e=e; gSegKind[gSegCount]=k; gSegCount++;
             if(k==SK_HEAP){
               g_HeapCount++;
@@ -434,28 +436,28 @@ jobs:
 
           static bool FindNames(void){
             time_t t0=time(NULL);
-            strcpy(g_Status,"sym");
+            strcpy(g_Status,"GNames: sym");
             if(NamesFromSym()) return true;
             g_An=g_Aw=g_RT=0;
-            strcpy(g_Status,"direct");
+            strcpy(g_Status,"GNames: image");
             if(DirectSlots(SK_IMAGE,t0+40)) return true;
-            strcpy(g_Status,"names-img");
+            strcpy(g_Status,"GNames: skan");
             ScanAnchors(SK_IMAGE,t0+60);
             if(g_An||g_Aw){
               hBuild();
-              strcpy(g_Status,"slots-img");
+              strcpy(g_Status,"GNames: sloty");
               if(ScanSlots(SK_IMAGE,t0+80)) return true;
             }
-            strcpy(g_Status,"names-heap");
+            strcpy(g_Status,"GNames: heap");
             ScanAnchors(SK_HEAP,t0+300);
             if(g_An||g_Aw){
               hBuild();
-              strcpy(g_Status,"slots");
+              strcpy(g_Status,"GNames: heap sloty");
               if(ScanSlots(-1,t0+440)) return true;
             }
-            strcpy(g_Status,"direct-heap");
+            strcpy(g_Status,"GNames: direct");
             if(DirectSlots(SK_HEAP,t0+560)) return true;
-            strcpy(g_Status,"runs");
+            strcpy(g_Status,"GNames: runs");
             if(NamesByRuns(SK_HEAP,24,t0+640)) return true;
             return NamesByRuns(SK_IMAGE,8,t0+680);
           }
@@ -567,7 +569,7 @@ jobs:
               }
               ezlog("names OK");
             }
-            strcpy(g_Status,"objects");
+            strcpy(g_Status,"GObjects");
             if(!gChunks&&!ObjectsFromSym()&&!FindObjectsGlobal(time(NULL)+320)&&!FindObjectsChunks(time(NULL)+520)){
               ezlog("objects FAIL r=%d t=%d",g_ReadFails,g_ObjTries);
               return false;
@@ -691,16 +693,19 @@ jobs:
               else if(g_Idx.lpn<16&&strstr(c,"LocalPlayer")&&!strstr(c,"Settings")&&!is_cdo(o)) g_Idx.lp[g_Idx.lpn++]=o;
               else if(g_Idx.pcn<32&&strstr(c,"PlayerController")&&!is_cdo(o)) g_Idx.pc[g_Idx.pcn++]=o;
               else if(g_Idx.won<12&&strstr(c,"World")&&!is_cdo(o)) g_Idx.wo[g_Idx.won++]=o;
+              /* FIX: przerwij gdy mam juz komplet potrzebnych klas */
+              if(g_Idx.gin>=1&&g_Idx.won>=1&&(g_Idx.lpn+g_Idx.pcn)>=1) break;
             }
             ezlog("idx gi=%d lp=%d pc=%d w=%d",g_Idx.gin,g_Idx.lpn,g_Idx.pcn,g_Idx.won);
           }
 
+          /* FIX: (pc&7) bylo zerem dla poprawnych wskaznikow */
           static bool PCFromLP(uint64_t lp){
             if(!lp) return false;
             if(off_LPC<0) off_LPC=find_ptr(lp,0x800,"PlayerController");
             if(off_LPC<0) return false;
             uint64_t pc=r<uint64_t>(lp+off_LPC);
-            if(pc>0x10000&&(pc&7)&&cls_has(pc,"PlayerController")){ g_PC=pc; return true; }
+            if(pc>0x10000&&!(pc&7)&&cls_has(pc,"PlayerController")){ g_PC=pc; return true; }
             return false;
           }
 
@@ -742,16 +747,16 @@ jobs:
             g_Resolving=true;
             g_LastTry=time(NULL);
             ezlog("--- start f%d num=%d",g_Fails,gNum);
-            strcpy(g_Status,"mem");
+            strcpy(g_Status,"pamiec");
             if(!mem_init()){ g_Fails++; FAIL("mem fail"); }
             if(!sdk_init()){ g_Fails++; g_Resolving=false; return; }
             if(g_World&&!WorldAlive()){ g_World=0; g_Ready=false; Drop(); }
 
             if(!g_PC||!cls_has(g_PC,"PlayerController")){
               g_PC=0;
-              strcpy(g_Status,"index");
+              strcpy(g_Status,"indeks obiektow");
               buildIndex();
-              strcpy(g_Status,"pc");
+              strcpy(g_Status,"szukam gracza");
               pickPC();
             }
             if(!g_PC&&!g_World) pickWorld();
@@ -761,7 +766,7 @@ jobs:
                 ezlog("brak PC DIAG lp=%d pc=%d gi=%d w=%d gs=%d",
                       count_cls("LocalPlayer"),count_cls("PlayerController"),count_cls("GameInstance"),
                       count_cls("World"),count_cls("GameState"));
-              FAIL("menu? wejdz do meczu");
+              FAIL("brak PC - wejdz do meczu");
             }
 
             if(!g_World){
@@ -775,7 +780,7 @@ jobs:
             if(off_PCP<0){ g_Fails++; FAIL("pawnoff"); }
             g_Pawn=0;
             uint64_t cd=r<uint64_t>(g_PC+off_PCP);
-            if(cd>0x10000&&cls_has(cd,"Pawn")) g_Pawn=cd;
+            if(cd>0x10000&&!(cd&7)&&cls_has(cd,"Pawn")) g_Pawn=cd;
 
             if(off_CAMM<0) off_CAMM=find_ptr(g_PC,0x1000,"PlayerCameraManager");
             if(off_CAMM<0){ g_Fails++; FAIL("cammgr"); }
@@ -845,9 +850,10 @@ jobs:
 
             ezlog("off LPC=%d pcp=%d cam=%d rot=%d gs=%d ps=%d psp=%d psn=%d root=%d loc=%d",
                   off_LPC,off_PCP,off_CAM,off_ROT,off_WGS,off_GSPS,off_PSP,off_PSN,off_ROOT,off_LOC);
-            if(!g_Pawn){ g_Ready=true; FAIL("brak pawla"); }
+            if(!g_Pawn){ g_Ready=true; g_Fails=0; FAIL("czekam na pawna"); }
             strcpy(g_Status,"OK");
             g_Ready=true;
+            g_Fails=0;
             g_Resolving=false;
             ezlog("--- OK");
           }
@@ -877,13 +883,14 @@ jobs:
               }
               if(g_Cfg.name&&e->lb[0])
                 [[NSString stringWithUTF8String:e->lb] drawAtPoint:CGPointMake(e->x1,e->y1-14)
-                                                    withAttributes:@{NSFontAttributeName:[UIFont boldSystemFontOfSize:10],
-                                                                     NSForegroundColorAttributeName:co}];
+                                                      withAttributes:@{NSFontAttributeName:[UIFont boldSystemFontOfSize:10],
+                                                                       NSForegroundColorAttributeName:co}];
             }
           }
           @end
 
-          static bool ValidPawn(uint64_t p,uint64_t l){ return p&&p!=l&&(p&7)&&cls_has(p,"Pawn"); }
+          /* FIX: (p&7) bylo zerem, wiec kazdy pawn wypadal */
+          static bool ValidPawn(uint64_t p,uint64_t l){ return p&&p!=l&&!(p&7)&&cls_has(p,"Pawn"); }
 
           static void Collect(uint64_t *out,uint64_t *st,int *n){
             *n=0;
@@ -933,7 +940,7 @@ jobs:
 
           static FVector AimPt(uint64_t p){
             FVector l=PLoc(p);
-            float h=(g_Cfg.hitbox==HB_HEAD)?62:(g_Cfg.hitbox==HB_CHEST)?8:-55;
+            float h=(g_Cfg.hitbox==HB_HEAD)?68:(g_Cfg.hitbox==HB_CHEST)?10:-55;
             return FVector(l.x,l.y,l.z+h);
           }
 
@@ -960,7 +967,7 @@ jobs:
             if(!WorldAlive()){ g_Ready=false; g_World=0; Drop(); return; }
             if(off_PCP>=0){
               uint64_t c=r<uint64_t>(g_PC+off_PCP);
-              g_Pawn=(c>0x10000&&cls_has(c,"Pawn"))?c:0;
+              g_Pawn=(c>0x10000&&!(c&7)&&cls_has(c,"Pawn"))?c:0;
             }
             uint64_t ls[64], st[64];
             int n=0;
@@ -982,7 +989,7 @@ jobs:
 
               if(g_Cfg.esp&&hc&&g_EntN<64){
                 float sx,sy,bx,by;
-                if(W2S(bs+FVector(0,0,88),&sx,&sy)&&W2S(bs-FVector(0,0,88),&bx,&by)){
+                if(W2S(bs+FVector(0,0,90),&sx,&sy)&&W2S(bs-FVector(0,0,90),&bx,&by)){
                   float hg=fabsf(by-sy), wd=hg*0.45f, y1=sy, y2=by;
                   if(y2<y1){ float t=y1; y1=y2; y2=t; }
                   Ent *e=&g_Ents[g_EntN++];
@@ -1067,9 +1074,10 @@ jobs:
 
           static void layoutScroll(void){
             if(!g_Panel||!g_Scroll) return;
-            CGFloat h=g_Panel.bounds.size.height-64;
+            CGFloat w=g_Panel.bounds.size.width, h=g_Panel.bounds.size.height-64;
             if(h<40) h=40;
-            g_Scroll.frame=CGRectMake(0,64,g_Panel.bounds.size.width,h);
+            g_Scroll.frame=CGRectMake(0,64,w,h);
+            if(g_Scroll.contentSize.width<w) g_Scroll.contentSize=CGSizeMake(w,g_Scroll.contentSize.height);
           }
 
           static void SavePos(NSString *k,UIView *v){
@@ -1125,7 +1133,8 @@ jobs:
             ezlog("=== start %s",NSTemporaryDirectory().UTF8String);
             dispatch_async(dispatch_get_global_queue(0,0),^{ resolve(); });
 
-            g_Root=[[PassView alloc] initWithFrame:UIScreen.mainScreen.bounds];
+            CGRect sb=UIScreen.mainScreen.bounds;
+            g_Root=[[PassView alloc] initWithFrame:sb];
             g_Root.backgroundColor=UIColor.clearColor;
 
             g_Esp=[[EspLayer alloc] initWithFrame:g_Root.bounds];
@@ -1133,7 +1142,7 @@ jobs:
 
             UIButton *fb=[UIButton buttonWithType:UIButtonTypeCustom];
             g_Fab=fb;
-            fb.frame=CGRectMake(20,120,48,48);
+            fb.frame=CGRectMake(20,80,48,48);
             fb.backgroundColor=[UIColor colorWithRed:0 green:0.45 blue:1 alpha:0.85];
             fb.layer.cornerRadius=24;
             [fb setTitle:@"EZ" forState:UIControlStateNormal];
@@ -1143,7 +1152,10 @@ jobs:
             [g_Root addSubview:fb];
             LoadPos(@"ez.fab",fb);
 
-            g_Panel=[[UIView alloc] initWithFrame:CGRectMake(20,120,262,420)];
+            /* FIX: panel nie moze byc wyzszy/szerszy niz ekran (landszaf) */
+            CGFloat pw=sb.size.width-40<280?sb.size.width-40:280;
+            CGFloat ph=sb.size.height-70<420?sb.size.height-70:420;
+            g_Panel=[[UIView alloc] initWithFrame:CGRectMake(20,80,pw,ph)];
             g_Panel.backgroundColor=[UIColor colorWithWhite:0.05 alpha:0.93];
             g_Panel.layer.cornerRadius=12;
             g_Panel.clipsToBounds=YES;
@@ -1151,45 +1163,44 @@ jobs:
             [g_Root addSubview:g_Panel];
             LoadPos(@"ez.panel",g_Panel);
 
-            UIView *hd=[[UIView alloc] initWithFrame:CGRectMake(0,0,262,52)];
+            UIView *hd=[[UIView alloc] initWithFrame:CGRectMake(0,0,pw,52)];
             hd.backgroundColor=[UIColor colorWithWhite:0.12 alpha:1.0];
             hd.userInteractionEnabled=YES;
+            hd.autoresizingMask=UIViewAutoresizingFlexibleWidth;
             [g_Panel addSubview:hd];
             [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
-            UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,8,190,22)];
-            t.text=@"EZFN 12.61.0";
+            UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,6,pw-60,20)];
+            t.text=@"EZFN 12.61.0 fix";
             t.textColor=UIColor.whiteColor;
             t.font=[UIFont boldSystemFontOfSize:15];
+            t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
             [hd addSubview:t];
 
-            UILabel *hn=[[UILabel alloc] initWithFrame:CGRectMake(12,30,190,14)];
-            hn.text=@"przeciągnij za ten pasek";
-            hn.textColor=UIColor.grayColor;
-            hn.font=[UIFont systemFontOfSize:9];
-            [hd addSubview:hn];
+            g_St=[[UILabel alloc] initWithFrame:CGRectMake(12,28,pw-60,14)];
+            g_St.text=@"start...";
+            g_St.textColor=UIColor.systemYellowColor;
+            g_St.font=[UIFont systemFontOfSize:10];
+            g_St.autoresizingMask=UIViewAutoresizingFlexibleWidth;
+            [hd addSubview:g_St];
 
             UIButton *cl=[UIButton buttonWithType:UIButtonTypeSystem];
-            cl.frame=CGRectMake(222,10,30,30);
+            cl.frame=CGRectMake(pw-38,10,30,30);
+            cl.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin;
             [cl setTitle:@"X" forState:UIControlStateNormal];
             [cl setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
             cl.titleLabel.font=[UIFont boldSystemFontOfSize:16];
             [cl addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
             [hd addSubview:cl];
 
-            g_Scroll=[[UIScrollView alloc] initWithFrame:CGRectMake(0,64,262,356)];
+            g_Scroll=[[UIScrollView alloc] initWithFrame:CGRectMake(0,64,pw,ph-64)];
             g_Scroll.showsVerticalScrollIndicator=YES;
             g_Scroll.alwaysBounceVertical=YES;
             g_Scroll.keyboardDismissMode=UIScrollViewKeyboardDismissModeOnDrag;
+            g_Scroll.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
             [g_Panel addSubview:g_Scroll];
 
-            g_St=[[UILabel alloc] initWithFrame:CGRectMake(12,4,238,14)];
-            g_St.text=@"resolving...";
-            g_St.textColor=UIColor.systemYellowColor;
-            g_St.font=[UIFont systemFontOfSize:10];
-            [g_Scroll addSubview:g_St];
-
-            CGFloat y=26;
+            CGFloat y=6;
             [self row:@"ESP" tag:0 bind:&g_Cfg.esp y:&y];
             [self row:@"Box" tag:1 bind:&g_Cfg.box y:&y];
             [self row:@"Nick" tag:2 bind:&g_Cfg.name y:&y];
@@ -1197,8 +1208,9 @@ jobs:
             [self row:@"Aimbot" tag:4 bind:&g_Cfg.aim y:&y];
 
             UISegmentedControl *hb=[[UISegmentedControl alloc] initWithItems:@[@"Głowa",@"Klatka",@"Biodro"]];
-            hb.frame=CGRectMake(12,y,238,30);
+            hb.frame=CGRectMake(12,y,pw-24,30);
             hb.selectedSegmentIndex=0;
+            hb.autoresizingMask=UIViewAutoresizingFlexibleWidth;
             [hb addTarget:self action:@selector(hitbox:) forControlEvents:UIControlEventValueChanged];
             [g_Scroll addSubview:hb];
             y+=38;
@@ -1208,18 +1220,20 @@ jobs:
             [self slider:@"Max dyst." min:50 max:800 tag:2 bind:&g_Cfg.distMax y:&y];
 
             UIButton *re=[UIButton buttonWithType:UIButtonTypeSystem];
-            re.frame=CGRectMake(12,y+2,238,30);
+            re.frame=CGRectMake(12,y+2,pw-24,30);
+            re.autoresizingMask=UIViewAutoresizingFlexibleWidth;
             [re setTitle:@"Przelicz offsety" forState:UIControlStateNormal];
             [re addTarget:self action:@selector(reload) forControlEvents:UIControlEventTouchUpInside];
             [g_Scroll addSubview:re];
 
-            UILabel *lg=[[UILabel alloc] initWithFrame:CGRectMake(12,y+34,238,14)];
+            UILabel *lg=[[UILabel alloc] initWithFrame:CGRectMake(12,y+34,pw-24,14)];
             lg.text=@"log: tmp/ezmenu.log";
             lg.textColor=UIColor.darkGrayColor;
             lg.font=[UIFont systemFontOfSize:9];
+            lg.autoresizingMask=UIViewAutoresizingFlexibleWidth;
             [g_Scroll addSubview:lg];
 
-            g_Scroll.contentSize=CGSizeMake(262,y+56);
+            g_Scroll.contentSize=CGSizeMake(pw,y+56);
 
             ensureAttached();
             ClampView(g_Fab);
@@ -1237,30 +1251,36 @@ jobs:
           }
 
           + (void)row:(NSString*)tt tag:(NSInteger)tg bind:(bool*)b y:(CGFloat*)y {
-            UILabel *l=[[UILabel alloc] initWithFrame:CGRectMake(12,*y,190,28)];
+            CGFloat W=g_Scroll.bounds.size.width;
+            UILabel *l=[[UILabel alloc] initWithFrame:CGRectMake(12,*y,W-84,28)];
             l.text=tt;
             l.textColor=UIColor.whiteColor;
             l.font=[UIFont systemFontOfSize:13];
+            l.autoresizingMask=UIViewAutoresizingFlexibleWidth;
             [g_Scroll addSubview:l];
-            UISwitch *s=[[UISwitch alloc] initWithFrame:CGRectMake(196,*y-2,51,31)];
+            UISwitch *s=[[UISwitch alloc] initWithFrame:CGRectMake(W-64,*y-2,51,31)];
             s.on=*b;
             s.tag=tg;
+            s.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin;
             [s addTarget:self action:@selector(sw:) forControlEvents:UIControlEventValueChanged];
             [g_Scroll addSubview:s];
             *y+=34;
           }
 
           + (void)slider:(NSString*)tt min:(float)mn max:(float)mx tag:(NSInteger)tg bind:(float*)b y:(CGFloat*)y {
-            UILabel *l=[[UILabel alloc] initWithFrame:CGRectMake(12,*y,238,16)];
+            CGFloat W=g_Scroll.bounds.size.width;
+            UILabel *l=[[UILabel alloc] initWithFrame:CGRectMake(12,*y,W-24,16)];
             l.text=[NSString stringWithFormat:@"%@: %.0f",tt,*b];
             l.textColor=UIColor.whiteColor;
             l.font=[UIFont systemFontOfSize:12];
+            l.autoresizingMask=UIViewAutoresizingFlexibleWidth;
             [g_Scroll addSubview:l];
-            UISlider *s=[[UISlider alloc] initWithFrame:CGRectMake(12,*y+16,238,28)];
+            UISlider *s=[[UISlider alloc] initWithFrame:CGRectMake(12,*y+16,W-24,28)];
             s.minimumValue=mn;
             s.maximumValue=mx;
             s.value=*b;
             s.tag=100+tg;
+            s.autoresizingMask=UIViewAutoresizingFlexibleWidth;
             [s addTarget:self action:@selector(sl:) forControlEvents:UIControlEventValueChanged];
             [g_Scroll addSubview:s];
             *y+=48;
@@ -1328,15 +1348,15 @@ jobs:
       - name: build
         run: |
           clang++ -target arm64-apple-ios14.0 \
-            -isysroot "$PWD/sdks/iPhoneOS14.5.sdk" \
-            -F"$PWD/sdks/iPhoneOS14.5.sdk/System/Library/Frameworks" \
-            -std=c++17 -fobjc-arc -fblocks -O2 -w -DNDEBUG \
-            -dynamiclib -fuse-ld=lld -nostdlib++ \
-            -Wl,-undefined,dynamic_lookup \
-            -Wl,-install_name,@executable_path/EzMenu.dylib \
-            -Wl,-platform_version,ios,14.0,14.5 \
-            -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
-            -o EzMenu.dylib EzMenu.mm
+              -isysroot "$PWD/sdks/iPhoneOS14.5.sdk" \
+              -F"$PWD/sdks/iPhoneOS14.5.sdk/System/Library/Frameworks" \
+              -std=c++17 -fobjc-arc -fblocks -O2 -w -DNDEBUG \
+              -dynamiclib -fuse-ld=lld -nostdlib++ \
+              -Wl,-undefined,dynamic_lookup \
+              -Wl,-install_name,@executable_path/EzMenu.dylib \
+              -Wl,-platform_version,ios,14.0,14.5 \
+              -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
+              -o EzMenu.dylib EzMenu.mm
 
       - name: verify
         run: |
