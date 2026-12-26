@@ -540,7 +540,6 @@ jobs:
             return n&&!strncmp(n,"Default__",9);
           }
 
-          /* FIX: obj_limit zastępuje brakujące cap_hint() */
           static inline int obj_limit(void){ int32_t c=gNum; return c>3000000?3000000:c; }
 
           template <typename F>
@@ -734,7 +733,7 @@ jobs:
             return -1;
           }
 
-          static int32_t off_LPC=-1, off_GILP=-1, off_WGS=-1, off_GSPS=-1, off_PSP=-1, off_PSN=-1, off_PCP=-1, off_CAMM=-1, off_CAM=-1, off_ROT=-1, off_ROOT=-1, off_LOC=-1;
+          static int32_t off_LPC=-1, off_GILP=-1, off_WGI=-1, off_WGS=-1, off_GSPS=-1, off_PSP=-1, off_PSN=-1, off_PCP=-1, off_CAMM=-1, off_CAM=-1, off_ROT=-1, off_ROOT=-1, off_LOC=-1;
           static uint64_t g_World=0, g_PC=0, g_Pawn=0, g_Target=0;
           static FVector g_CL;
           static FRotator g_CR;
@@ -749,7 +748,7 @@ jobs:
           static void Drop(void){ g_PC=0; g_Pawn=0; g_Target=0; }
 
           static void resetOffsets(void){
-            off_LPC=off_GILP=off_WGS=off_GSPS=off_PSP=off_PSN=off_PCP=off_CAMM=off_CAM=off_ROT=off_ROOT=off_LOC=-1;
+            off_LPC=off_GILP=off_WGI=off_WGS=off_GSPS=off_PSP=off_PSN=off_PCP=off_CAMM=off_CAM=off_ROT=off_ROOT=off_LOC=-1;
             g_World=0; g_PC=0; g_Pawn=0; g_Target=0;
             g_Ready=false;
           }
@@ -780,7 +779,7 @@ jobs:
             scanObjs([](uint64_t o){
               const char *c=cls_name(o);
               if(!c) return;
-              if(g_Idx.gin<6&&strstr(c,"GameInstance")&&!strstr(c,"Module")&&!is_cdo(o)) g_Idx.gi[g_Idx.gin++]=o;
+              if(g_Idx.gin<6&&(strstr(c,"GameInstance")||(strstr(c,"Instance")&&!strstr(c,"Module")&&!strstr(c,"Subsystem")))&&!is_cdo(o)) g_Idx.gi[g_Idx.gin++]=o;
               else if(g_Idx.lpn<16&&strstr(c,"LocalPlayer")&&!strstr(c,"Settings")&&!is_cdo(o)) g_Idx.lp[g_Idx.lpn++]=o;
               else if(g_Idx.pcn<32&&strstr(c,"PlayerController")&&!is_cdo(o)) g_Idx.pc[g_Idx.pcn++]=o;
               else if(g_Idx.won<12&&strstr(c,"World")&&!is_cdo(o)) g_Idx.wo[g_Idx.won++]=o;
@@ -790,7 +789,7 @@ jobs:
 
           static bool PCFromLP(uint64_t lp){
             if(!lp) return false;
-            if(off_LPC<0) off_LPC=find_ptr(lp,0x800,"PlayerController");
+            if(off_LPC<0) off_LPC=find_ptr(lp,0x1000,"PlayerController");
             if(off_LPC<0) return false;
             uint64_t pc=r<uint64_t>(lp+off_LPC);
             if(pc>0x10000&&!(pc&7)&&cls_has(pc,"PlayerController")){ g_PC=pc; return true; }
@@ -803,21 +802,33 @@ jobs:
             return c;
           }
 
+          /* FIX: trzy niezalezne drogi do PC */
           static void pickPC(void){
-            for(int i=0;i<g_Idx.gin&&!g_PC;i++){
-              uint64_t gi=g_Idx.gi[i];
-              if(off_GILP<0) off_GILP=find_tarr(gi,0x500,"LocalPlayer");
-              if(off_GILP<0) continue;
-              uint64_t lp=tfirst(gi,off_GILP,"LocalPlayer");
-              if(lp) PCFromLP(lp);
-              if(!g_World) g_World=WorldFromOuter(gi);
-            }
             for(int i=0;i<g_Idx.lpn&&!g_PC;i++) PCFromLP(g_Idx.lp[i]);
-            for(int i=0;i<g_Idx.pcn&&!g_PC;i++){
-              uint64_t o=g_Idx.pc[i];
-              if(find_ptr(o,0x800,"LocalPlayer")<0) continue;
-              g_PC=o;
+            if(g_PC) return;
+
+            for(int i=0;i<g_Idx.won&&!g_PC;i++){
+              uint64_t w=g_Idx.wo[i];
+              if(off_WGI<0) off_WGI=find_ptr(w,0x1000,"GameInstance");
+              if(off_WGI<0) continue;
+              uint64_t gi=r<uint64_t>(w+off_WGI);
+              if(gi<0x10000) continue;
+              int32_t o=find_tarr(gi,0x600,"LocalPlayer");
+              if(o<0) continue;
+              uint64_t lp=tfirst(gi,o,"LocalPlayer");
+              if(lp) PCFromLP(lp);
             }
+            if(g_PC) return;
+
+            uint64_t withLP=0, withCam=0;
+            for(int i=0;i<g_Idx.pcn;i++){
+              uint64_t o=g_Idx.pc[i];
+              if(!withLP&&find_ptr(o,0x1000,"LocalPlayer")>=0) withLP=o;
+              if(!withCam&&find_ptr(o,0x1000,"PlayerCameraManager")>=0) withCam=o;
+            }
+            if(withLP) g_PC=withLP;
+            else if(withCam) g_PC=withCam;
+            else if(g_Idx.pcn) g_PC=g_Idx.pc[0];
           }
 
           static void pickWorld(void){
@@ -1174,9 +1185,13 @@ jobs:
             v.frame=f;
           }
 
+          /* FIX: przewijanie tylko do widocznej czesci panelu */
           static void layoutScroll(void){
             if(!g_Panel||!g_Scroll) return;
-            CGFloat w=g_Panel.bounds.size.width, h=g_Panel.bounds.size.height-64;
+            CGFloat w=g_Panel.bounds.size.width;
+            CGFloat vis=g_Bounds.size.height-g_Panel.frame.origin.y-64-10;
+            CGFloat h=g_Panel.bounds.size.height-64;
+            if(h>vis) h=vis;
             if(h<40) h=40;
             g_Scroll.frame=CGRectMake(0,64,w,h);
             if(g_Scroll.contentSize.width<w) g_Scroll.contentSize=CGSizeMake(w,g_Scroll.contentSize.height);
@@ -1255,7 +1270,8 @@ jobs:
             LoadPos(@"ez.fab",fb);
 
             CGFloat pw=sb.size.width-40<280?sb.size.width-40:280;
-            CGFloat ph=sb.size.height-70<420?sb.size.height-70:420;
+            CGFloat ph=sb.size.height-110<420?sb.size.height-110:420;
+            if(ph<220) ph=220;
             g_Panel=[[UIView alloc] initWithFrame:CGRectMake(20,80,pw,ph)];
             g_Panel.backgroundColor=[UIColor colorWithWhite:0.05 alpha:0.93];
             g_Panel.layer.cornerRadius=12;
@@ -1272,7 +1288,7 @@ jobs:
             [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
             UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,6,pw-60,20)];
-            t.text=@"EZFN 12.61.0 fix4";
+            t.text=@"EZFN 12.61.0 fix5";
             t.textColor=UIColor.whiteColor;
             t.font=[UIFont boldSystemFontOfSize:15];
             t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
