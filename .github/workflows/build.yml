@@ -1,11 +1,12 @@
 name: build
 on: [push, workflow_dispatch]
 jobs:
-
   build:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: waruhachi/theos-action@v2.6.5
+
       - name: Build dylib
         
         run: |
@@ -763,7 +764,19 @@ jobs:
               }
           }
           SRC
-          xcrun --sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=14.0 -std=c++17 -fobjc-arc -O2 -w -dynamiclib -install_name @executable_path/EzMenu.dylib -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics -undefined dynamic_lookup -o EzMenu.dylib EzMenu.mm
+          cat > Makefile << 'EOF'
+          ARCHS = arm64
+          TARGET = iphone:clang:latest:15.0
+          include $(THEOS)/makefiles/common.mk
+          TWEAK_NAME = EzMenu
+          EzMenu_FILES = EzMenu.mm
+          EzMenu_FRAMEWORKS = UIKit Foundation QuartzCore CoreGraphics
+          EzMenu_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
+          include $(THEOS_MAKE_PATH)/tweak.mk
+          EOF
+          make
+          cp .theos/obj/debug/EzMenu.dylib EzMenu.dylib
+
       - uses: actions/upload-artifact@v4
         with:
           name: EzMenu
