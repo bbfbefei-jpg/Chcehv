@@ -75,6 +75,9 @@ jobs:
           static uint64_t gScanned = 0;
           static uint64_t g_HeapMin = 0, g_HeapMax = 0;
 
+          static uint64_t g_HS[MAXSEG], g_HE[MAXSEG];
+          static int g_HN = 0;
+
           static bool mem_read(uint64_t addr, void *out, size_t len) {
               if (!addr || !out || !len) return false;
               vm_size_t got = 0;
@@ -156,7 +159,7 @@ jobs:
           static void collect_heap(void) {
               vm_address_t a = 0x10000;
               int guard = 0;
-              while (a < 0x10000000000ULL && gSegCount < MAXSEG - 16 && guard < 800000) {
+              while (a < 0x10000000000ULL && gSegCount < MAXSEG - 16 && guard < 900000) {
                   guard++;
                   vm_size_t size = 0;
                   vm_region_submap_info_data_64_t info;
@@ -169,6 +172,34 @@ jobs:
                       add_seg(a, a + size, SK_HEAP);
                   a += size;
               }
+          }
+
+          static int cmpSeg(const void *a, const void *b) {
+              uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+              return (x < y) ? -1 : (x > y) ? 1 : 0;
+          }
+
+          static void buildHeapIndex(void) {
+              g_HN = 0;
+              for (int i = 0; i < gSegCount && g_HN < MAXSEG; i++) {
+                  if (gSegKind[i] != SK_HEAP) continue;
+                  g_HS[g_HN] = gSegs[i].s;
+                  g_HE[g_HN] = gSegs[i].e;
+                  g_HN++;
+              }
+              qsort(g_HS, (size_t)g_HN, sizeof(uint64_t), cmpSeg);
+              qsort(g_HE, (size_t)g_HN, sizeof(uint64_t), cmpSeg);
+          }
+
+          static bool HeapHas(uint64_t v) {
+              if (v < g_HeapMin || v >= g_HeapMax) return false;
+              int lo = 0, hi = g_HN - 1, best = -1;
+              while (lo <= hi) {
+                  int m = (lo + hi) >> 1;
+                  if (g_HS[m] <= v) { best = m; lo = m + 1; } else hi = m - 1;
+              }
+              if (best < 0) return false;
+              return v < g_HE[best];
           }
 
           static bool mem_init(void) {
@@ -207,8 +238,9 @@ jobs:
               }
 
               collect_heap();
+              buildHeapIndex();
 
-              if (!gSegCount) return false;
+              if (!gSegCount || !g_HN) return false;
               g_MemInit = true;
               return true;
           }
@@ -298,46 +330,44 @@ jobs:
           static const uint8_t AP_NONEW[10] = { 0x09, 0x00, 'N', 0x00, 'o', 0x00, 'n', 0x00, 'e', 0x00 };
           static const uint8_t AP_BYTE[15]  = { 0x18, 0x00, 'B', 'y', 't', 'e', 'P', 'r', 'o', 'p', 'e', 'r', 't', 'y', 0x00 };
 
-          static bool InHeap(uint64_t v) { return v >= g_HeapMin && v < g_HeapMax; }
+          static int g_RunTests = 0;
 
+          static bool TestSlotTarget(uint64_t slot) {
+              uint64_t t = r<uint64_t>(slot);
+              if (!HeapHas(t)) return false;
+              uint8_t b[10];
+              if (!mem_read(t, b, 10)) return false;
+              if (memcmp(b, AP_NONE, 7) && memcmp(b, AP_NONEW, 9)) return false;
+              g_RunTests++;
+              return TrySlot(slot);
+          }
+
+          /* strumieniowo: szukamy ciagow wskaznikow do heapu w danych obrazu */
           static bool NamesByRuns(time_t deadline) {
               const size_t CH = 2 << 20;
               uint8_t *buf = (uint8_t *)malloc(CH + 64);
               if (!buf) return false;
-              uint64_t runs[1024];
-              int runN = 0;
               int streak = 0;
 
-              for (int i = 0; i < gSegCount && runN < 1024; i++) {
+              for (int i = 0; i < gSegCount; i++) {
                   if (gSegKind[i] != SK_IMAGE) continue;
                   for (uint64_t a = gSegs[i].s; a + 0x40 < gSegs[i].e; a += CH) {
-                      if (time(NULL) > deadline) break;
+                      if (time(NULL) > deadline) { free(buf); return false; }
                       size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
                       if (len < 0x40) break;
                       read_soft(a, buf, len);
                       size_t lim = len & ~(size_t)7;
                       for (size_t o = 0; o + 8 <= lim; o += 8) {
                           uint64_t v = *(uint64_t *)(buf + o);
-                          if ((v & 1) == 0 && InHeap(v)) {
+                          if ((v & 1) == 0 && HeapHas(v)) {
                               streak++;
-                              if (streak == 8 && runN < 1024) runs[runN++] = a + o - 7 * 8;
+                              if (streak >= 8 && streak <= 26) {
+                                  if (TestSlotTarget(a + o)) { free(buf); return true; }
+                              }
                           } else {
                               streak = 0;
                           }
                       }
-                  }
-              }
-              if (!runN) { free(buf); return false; }
-
-              for (int i = 0; i < runN; i++) {
-                  for (int k = 0; k < 64; k++) {
-                      uint64_t slot = runs[i] + (uint64_t)k * 8;
-                      uint64_t target = r<uint64_t>(slot);
-                      if (!InHeap(target)) continue;
-                      uint8_t t[10];
-                      if (!mem_read(target, t, 10)) continue;
-                      if (memcmp(t, AP_NONE, 7) && memcmp(t, AP_NONEW, 9)) continue;
-                      if (TrySlot(slot)) { free(buf); return true; }
                   }
               }
               free(buf);
@@ -418,7 +448,6 @@ jobs:
                       size_t lim = len & ~(size_t)7;
                       for (size_t o = 0; o + 8 <= lim; o += 8) {
                           uint64_t v = *(uint64_t *)(buf + o);
-                          if (!InHeap(v)) continue;
                           if (!hHas(v)) continue;
                           if (TrySlot(a + o)) return true;
                       }
@@ -436,13 +465,14 @@ jobs:
               strcpy(g_Status, "sym");
               if (NamesFromSym()) { free(buf); return true; }
 
+              g_RunTests = 0;
               strcpy(g_Status, "runs");
-              if (NamesByRuns(t0 + 200)) { free(buf); return true; }
+              if (NamesByRuns(t0 + 300)) { free(buf); return true; }
 
               g_AnchorStrong = 0;
               g_AnchorWeak = 0;
               strcpy(g_Status, "names");
-              FindAnchors(t0 + 420);
+              FindAnchors(t0 + 520);
 
               char b[64];
               snprintf(b, sizeof(b), "names a%d/%d", g_AnchorStrong, g_AnchorWeak);
@@ -452,14 +482,14 @@ jobs:
               bool ok = false;
               if (g_AnchorStrong) {
                   hBuild(g_AnchorStrong);
-                  ok = ScanSlots(SK_IMAGE, buf, t0 + 500);
-                  if (!ok) ok = ScanSlots(-1, buf, t0 + 600);
+                  ok = ScanSlots(SK_IMAGE, buf, t0 + 600);
+                  if (!ok) ok = ScanSlots(-1, buf, t0 + 700);
               }
               if (!ok && g_AnchorWeak) {
                   memmove(g_Anch, g_Anch + 48, sizeof(uint64_t) * (size_t)g_AnchorWeak);
                   hBuild(g_AnchorWeak);
-                  ok = ScanSlots(SK_IMAGE, buf, t0 + 660);
-                  if (!ok) ok = ScanSlots(-1, buf, t0 + 760);
+                  ok = ScanSlots(SK_IMAGE, buf, t0 + 760);
+                  if (!ok) ok = ScanSlots(-1, buf, t0 + 860);
               }
               free(buf);
               return ok;
@@ -566,7 +596,7 @@ jobs:
                       for (size_t o = 0; o + 16 <= PG; o += 8) {
                           uint64_t q0 = *(uint64_t *)(buf + o);
                           if (q0 & 0xFFF) continue;
-                          if (!InHeap(q0)) continue;
+                          if (!HeapHas(q0)) continue;
                           uint64_t slot = a + o;
                           if (!ChunkOkAny(slot, 0)) continue;
                           if (!ChunkOkAny(slot, 1)) continue;
@@ -599,8 +629,8 @@ jobs:
               if (!gNames) {
                   if (!FindNames()) {
                       char b[96];
-                      snprintf(b, sizeof(b), "names fail r%d s%d h%d a%d/%d",
-                               g_ReadFails, gSegCount, g_HeapCount, g_AnchorStrong, g_AnchorWeak);
+                      snprintf(b, sizeof(b), "names fail r%d s%d h%d a%d/%d t%d",
+                               g_ReadFails, gSegCount, g_HeapCount, g_AnchorStrong, g_AnchorWeak, g_RunTests);
                       strcpy(g_Status, b);
                       return false;
                   }
