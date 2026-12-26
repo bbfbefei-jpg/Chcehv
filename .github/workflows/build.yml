@@ -482,7 +482,6 @@ jobs:
             return false;
           }
 
-          /* FIX: stride FUObjectItem nie musi byc 0x10 - wykrywamy go */
           static const int STRIDES[4]={0x10,0x18,0x20,0x28};
           static int strideScore(uint64_t c,int stride,int cnt){
             int ok=0;
@@ -490,7 +489,6 @@ jobs:
             return ok;
           }
 
-          /* FIX: ne musi byc realne (setki tysiecy), a uklad potwierdzony na 3 chunkach */
           static bool TryObjects(uint64_t ch,int32_t ne,int32_t mc){
             if(ch<0x10000||(ch&7)||ne<0x10000||ne>0x8000000||mc<2||mc>0x4000) return false;
             if((int64_t)mc*0x10000<(int64_t)ne) return false;
@@ -542,11 +540,13 @@ jobs:
             return n&&!strncmp(n,"Default__",9);
           }
 
-          /* FIX: skan blokowy - 1 odczyt na 2048 obiektow */
+          /* FIX: obj_limit zastępuje brakujące cap_hint() */
+          static inline int obj_limit(void){ int32_t c=gNum; return c>3000000?3000000:c; }
+
           template <typename F>
           static void scanObjs(F fn,int maxObj,time_t dl){
             if(!gChunks) return;
-            int n=maxObj<cap_hint()?maxObj:cap_hint();
+            int n=maxObj<obj_limit()?maxObj:obj_limit();
             const int PER=2048;
             uint8_t *buf=(uint8_t*)malloc((size_t)PER*gStride);
             if(!buf) return;
@@ -675,10 +675,12 @@ jobs:
               }
             }
             ezlog("objects OK n=%d stride=0x%X",gNum,gStride);
-            int lim=cap_hint()>20?20:cap_hint();
+            int lim=obj_limit()>20?20:obj_limit();
             for(int i=0;i<lim;i++){
               uint64_t o=obj_at(i);
-              ezlog("obj[%d] %p %s : %s",i,(void*)o,o?(NameEntry(r<int32_t>(o+0x18))?NameEntry(r<int32_t>(o+0x18)):"-"):"-",o?(cls_name(o)?cls_name(o):"-"):"-");
+              const char *nm=o?NameEntry(r<int32_t>(o+0x18)):nullptr;
+              const char *cn=o?cls_name(o):nullptr;
+              ezlog("obj[%d] %p %s : %s",i,(void*)o,nm?nm:"-",cn?cn:"-");
             }
             return true;
           }
@@ -1270,7 +1272,7 @@ jobs:
             [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
             UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,6,pw-60,20)];
-            t.text=@"EZFN 12.61.0 fix3";
+            t.text=@"EZFN 12.61.0 fix4";
             t.textColor=UIColor.whiteColor;
             t.font=[UIFont boldSystemFontOfSize:15];
             t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
