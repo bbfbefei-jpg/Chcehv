@@ -57,6 +57,7 @@ jobs:
           enum { HB_HEAD=0, HB_CHEST=1, HB_PELVIS=2 };
           enum { SK_IMAGE=0, SK_HEAP=1 };
           static bool g_Ready=false, g_Resolving=false, g_MemInit=false;
+          static volatile bool g_Force=false;   /* FIX: wymuszone przeliczenie offsetow */
           static char g_Status[128]="start";
 
           static int g_ReadFails=0, g_Fails=0, g_ObjTries=0;
@@ -68,6 +69,7 @@ jobs:
           static UILabel *g_St=nullptr;
           static CADisplayLink *g_Link=nullptr;
           static CGRect g_Bounds;
+          static int g_EntN=0;
 
           static void ezlog(const char *fmt, ...) {
             if(!gLog){
@@ -120,7 +122,6 @@ jobs:
 
           static bool add_seg(uint64_t s,uint64_t e,uint8_t k){
             if(!s||e<=s||gSegCount>=MAXSEG) return false;
-            /* tanie dedupe: regiony lecą rosnąco, wystarczy ogon */
             for(int i=gSegCount-1;i>=0&&i>gSegCount-8;i--)
               if(s>=gSegs[i].s&&e<=gSegs[i].e) return false;
             gSegs[gSegCount].s=s; gSegs[gSegCount].e=e; gSegKind[gSegCount]=k; gSegCount++;
@@ -659,6 +660,14 @@ jobs:
             return off_WGS<0||r<uint64_t>(g_World+off_WGS)>0x10000;
           }
           static void Drop(void){ g_PC=0; g_Pawn=0; g_Target=0; }
+
+          /* FIX: przycisk "Przelicz offsety" musi naprawde wyzerowac offsety */
+          static void resetOffsets(void){
+            off_LPC=off_GILP=off_WGS=off_GSPS=off_PSP=off_PSN=off_PCP=off_CAMM=off_CAM=off_ROT=off_ROOT=off_LOC=-1;
+            g_World=0; g_PC=0; g_Pawn=0; g_Target=0;
+            g_Ready=false;
+          }
+
           static uint64_t GS(void){ return (g_World&&off_WGS>=0)?r<uint64_t>(g_World+off_WGS):0; }
 
           static FVector PLoc(uint64_t p){
@@ -684,7 +693,9 @@ jobs:
           static void buildIndex(void){
             memset(&g_Idx,0,sizeof(g_Idx));
             int n=cap();
+            time_t dl=time(NULL)+25;              /* FIX: indeks nie moze wisiec w nieskonczonosc */
             for(int i=0;i<n;i++){
+              if((i&0x3FFF)==0&&time(NULL)>dl) break;
               uint64_t o=obj_at(i);
               if(!o) continue;
               const char *c=cls_name(o);
@@ -693,7 +704,6 @@ jobs:
               else if(g_Idx.lpn<16&&strstr(c,"LocalPlayer")&&!strstr(c,"Settings")&&!is_cdo(o)) g_Idx.lp[g_Idx.lpn++]=o;
               else if(g_Idx.pcn<32&&strstr(c,"PlayerController")&&!is_cdo(o)) g_Idx.pc[g_Idx.pcn++]=o;
               else if(g_Idx.won<12&&strstr(c,"World")&&!is_cdo(o)) g_Idx.wo[g_Idx.won++]=o;
-              /* FIX: przerwij gdy mam juz komplet potrzebnych klas */
               if(g_Idx.gin>=1&&g_Idx.won>=1&&(g_Idx.lpn+g_Idx.pcn)>=1) break;
             }
             ezlog("idx gi=%d lp=%d pc=%d w=%d",g_Idx.gin,g_Idx.lpn,g_Idx.pcn,g_Idx.won);
@@ -710,8 +720,8 @@ jobs:
           }
 
           static int count_cls(const char *s){
-            int n=cap(), c=0;
-            for(int i=0;i<n&&c<500;i++){ uint64_t o=obj_at(i); if(o&&cls_has(o,s)) c++; }
+            int n=cap(), c=0, lim=n>400000?400000:n;   /* FIX: diagnostyka bez 3 mln odczytow */
+            for(int i=0;i<lim&&c<500;i++){ uint64_t o=obj_at(i); if(o&&cls_has(o,s)) c++; }
             return c;
           }
 
@@ -746,6 +756,11 @@ jobs:
             if(g_Resolving) return;
             g_Resolving=true;
             g_LastTry=time(NULL);
+            if(g_Force){                       /* FIX: reczne przeliczenie offsetow */
+              g_Force=false;
+              resetOffsets();
+              ezlog("--- FORCE reset");
+            }
             ezlog("--- start f%d num=%d",g_Fails,gNum);
             strcpy(g_Status,"pamiec");
             if(!mem_init()){ g_Fails++; FAIL("mem fail"); }
@@ -766,7 +781,11 @@ jobs:
                 ezlog("brak PC DIAG lp=%d pc=%d gi=%d w=%d gs=%d",
                       count_cls("LocalPlayer"),count_cls("PlayerController"),count_cls("GameInstance"),
                       count_cls("World"),count_cls("GameState"));
-              FAIL("brak PC - wejdz do meczu");
+              char dg[96];
+              snprintf(dg,sizeof(dg),"brak PC lp=%d pc=%d gi=%d w=%d",
+                       count_cls("LocalPlayer"),count_cls("PlayerController"),
+                       count_cls("GameInstance"),count_cls("World"));
+              FAIL(dg);
             }
 
             if(!g_World){
@@ -819,6 +838,15 @@ jobs:
                 }
               }
             }
+            /* FIX: kamera musi byc przy wlasnym pawle, inaczej offset jest smieciem */
+            if(g_Pawn&&off_LOC>=0){
+              FVector pl=PLoc(g_Pawn);
+              if(!pl.ok()||(pl-cam).len()>1500){
+                off_CAM=-1; off_LOC=-1;
+                g_Fails++;
+                FAIL("cam daleko");
+              }
+            }
 
             if(off_ROT<0){
               FRotator cr=r<FRotator>(mg+off_CAM+0x1C);
@@ -859,8 +887,7 @@ jobs:
           }
 
           struct Ent { float x1,y1,x2,y2,d; char lb[64]; };
-          static Ent g_Ents[64];
-          static int g_EntN=0;
+          static Ent g_Ents[96];
 
           @interface EspLayer : UIView @end
           @implementation EspLayer
@@ -898,13 +925,14 @@ jobs:
             if(!gs||off_GSPS<0||off_PSP<0) return;
             uint64_t d=r<uint64_t>(gs+off_GSPS);
             int32_t num=r<int32_t>(gs+off_GSPS+8);
-            if(d<0x10000||num<1||num>64) return;
-            for(int i=0;i<num;i++){
+            /* FIX: w BR PlayerArray ma ~100 wpisow, nie 64 */
+            if(d<0x10000||num<1||num>256) return;
+            for(int i=0;i<num&&*n<256;i++){
               uint64_t ps=r<uint64_t>(d+i*8);
               if(ps<0x10000) continue;
               uint64_t pw=r<uint64_t>(ps+off_PSP);
               if(!ValidPawn(pw,g_Pawn)) continue;
-              if(*n<64){ st[*n]=ps; out[(*n)++]=pw; }
+              st[*n]=ps; out[(*n)++]=pw;
             }
           }
 
@@ -969,7 +997,7 @@ jobs:
               uint64_t c=r<uint64_t>(g_PC+off_PCP);
               g_Pawn=(c>0x10000&&!(c&7)&&cls_has(c,"Pawn"))?c:0;
             }
-            uint64_t ls[64], st[64];
+            uint64_t ls[256], st[256];
             int n=0;
             Collect(ls,st,&n);
 
@@ -987,7 +1015,7 @@ jobs:
               float di=(bs-rf).len()/100;
               if(di>g_Cfg.distMax) continue;
 
-              if(g_Cfg.esp&&hc&&g_EntN<64){
+              if(g_Cfg.esp&&hc&&g_EntN<96){
                 float sx,sy,bx,by;
                 if(W2S(bs+FVector(0,0,90),&sx,&sy)&&W2S(bs-FVector(0,0,90),&bx,&by)){
                   float hg=fabsf(by-sy), wd=hg*0.45f, y1=sy, y2=by;
@@ -1152,7 +1180,6 @@ jobs:
             [g_Root addSubview:fb];
             LoadPos(@"ez.fab",fb);
 
-            /* FIX: panel nie moze byc wyzszy/szerszy niz ekran (landszaf) */
             CGFloat pw=sb.size.width-40<280?sb.size.width-40:280;
             CGFloat ph=sb.size.height-70<420?sb.size.height-70:420;
             g_Panel=[[UIView alloc] initWithFrame:CGRectMake(20,80,pw,ph)];
@@ -1171,7 +1198,7 @@ jobs:
             [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
             UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,6,pw-60,20)];
-            t.text=@"EZFN 12.61.0 fix";
+            t.text=@"EZFN 12.61.0 fix2";
             t.textColor=UIColor.whiteColor;
             t.font=[UIFont boldSystemFontOfSize:15];
             t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
@@ -1200,7 +1227,26 @@ jobs:
             g_Scroll.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
             [g_Panel addSubview:g_Scroll];
 
-            CGFloat y=6;
+            /* FIX: akcja na gorze, zeby zawsze byla osiagalna */
+            UIButton *re=[UIButton buttonWithType:UIButtonTypeCustom];
+            re.frame=CGRectMake(12,6,pw-24,32);
+            re.backgroundColor=[UIColor colorWithRed:0.0 green:0.35 blue:0.85 alpha:0.95];
+            re.layer.cornerRadius=8;
+            re.titleLabel.font=[UIFont boldSystemFontOfSize:13];
+            re.autoresizingMask=UIViewAutoresizingFlexibleWidth;
+            [re setTitle:@"Przelicz offsety" forState:UIControlStateNormal];
+            [re setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+            [re addTarget:self action:@selector(reload) forControlEvents:UIControlEventTouchUpInside];
+            [g_Scroll addSubview:re];
+
+            UILabel *lg=[[UILabel alloc] initWithFrame:CGRectMake(12,42,pw-24,14)];
+            lg.text=@"log: tmp/ezmenu.log";
+            lg.textColor=UIColor.darkGrayColor;
+            lg.font=[UIFont systemFontOfSize:9];
+            lg.autoresizingMask=UIViewAutoresizingFlexibleWidth;
+            [g_Scroll addSubview:lg];
+
+            CGFloat y=62;
             [self row:@"ESP" tag:0 bind:&g_Cfg.esp y:&y];
             [self row:@"Box" tag:1 bind:&g_Cfg.box y:&y];
             [self row:@"Nick" tag:2 bind:&g_Cfg.name y:&y];
@@ -1219,30 +1265,17 @@ jobs:
             [self slider:@"Smooth" min:1 max:20 tag:1 bind:&g_Cfg.smooth y:&y];
             [self slider:@"Max dyst." min:50 max:800 tag:2 bind:&g_Cfg.distMax y:&y];
 
-            UIButton *re=[UIButton buttonWithType:UIButtonTypeSystem];
-            re.frame=CGRectMake(12,y+2,pw-24,30);
-            re.autoresizingMask=UIViewAutoresizingFlexibleWidth;
-            [re setTitle:@"Przelicz offsety" forState:UIControlStateNormal];
-            [re addTarget:self action:@selector(reload) forControlEvents:UIControlEventTouchUpInside];
-            [g_Scroll addSubview:re];
-
-            UILabel *lg=[[UILabel alloc] initWithFrame:CGRectMake(12,y+34,pw-24,14)];
-            lg.text=@"log: tmp/ezmenu.log";
-            lg.textColor=UIColor.darkGrayColor;
-            lg.font=[UIFont systemFontOfSize:9];
-            lg.autoresizingMask=UIViewAutoresizingFlexibleWidth;
-            [g_Scroll addSubview:lg];
-
-            g_Scroll.contentSize=CGSizeMake(pw,y+56);
+            g_Scroll.contentSize=CGSizeMake(pw,y+10);
 
             ensureAttached();
             ClampView(g_Fab);
             ClampView(g_Panel);
             layoutScroll();
 
-            [NSTimer scheduledTimerWithTimeInterval:10.0 repeats:YES block:^(NSTimer *tm){
-              if(time(NULL)-g_LastTry<20) return;
-              if(!g_Ready||!g_Pawn) dispatch_async(dispatch_get_global_queue(0,0),^{ resolve(); });
+            /* FIX: timer 1 s, zeby reczne przeliczenie ruszalo od razu */
+            [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *tm){
+              if(!g_Force&&time(NULL)-g_LastTry<20) return;
+              if(g_Force||!g_Ready||!g_Pawn) dispatch_async(dispatch_get_global_queue(0,0),^{ resolve(); });
             }];
 
             g_Link=[CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
@@ -1303,8 +1336,15 @@ jobs:
           + (void)hitbox:(UISegmentedControl*)s { g_Cfg.hitbox=(int)s.selectedSegmentIndex; }
 
           + (void)reload {
-            g_Ready=false; g_World=0; Drop();
-            dispatch_async(dispatch_get_global_queue(0,0),^{ resolve(); });
+            g_Force=true;
+            g_Ready=false;
+            g_World=0;
+            Drop();
+            g_EntN=0;
+            if(g_Esp) [g_Esp setNeedsDisplay];
+            strcpy(g_Status,"przeliczam offsety...");
+            ezlog("reload pressed");
+            if(!g_Resolving) dispatch_async(dispatch_get_global_queue(0,0),^{ resolve(); });
           }
           + (void)toggle { g_Panel.hidden=!g_Panel.hidden; }
 
