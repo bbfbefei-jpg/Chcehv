@@ -66,6 +66,7 @@ jobs:
           #define MAXIMG 48
           #define SCAN_BUDGET (32000ULL << 20)
           #define MIN_SEG 0x4000ULL
+          #define ANCH_MAX_SEG 0x10000000ULL
           struct Seg { uint64_t s, e; };
           static Seg gSegs[MAXSEG];
           static uint8_t gSegKind[MAXSEG];
@@ -186,11 +187,6 @@ jobs:
               walk_regions(0x10000, 0, &guard);
           }
 
-          static int cmpSeg(const void *a, const void *b) {
-              uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-              return (x < y) ? -1 : (x > y) ? 1 : 0;
-          }
-
           static void buildHeapIndex(void) {
               g_HN = 0;
               for (int i = 0; i < gSegCount && g_HN < MAXSEG; i++) {
@@ -199,8 +195,14 @@ jobs:
                   g_HE[g_HN] = gSegs[i].e;
                   g_HN++;
               }
-              qsort(g_HS, (size_t)g_HN, sizeof(uint64_t), cmpSeg);
-              qsort(g_HE, (size_t)g_HN, sizeof(uint64_t), cmpSeg);
+              qsort(g_HS, (size_t)g_HN, sizeof(uint64_t), [](const void *a, const void *b) {
+                  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+                  return (x < y) ? -1 : (x > y) ? 1 : 0;
+              });
+              qsort(g_HE, (size_t)g_HN, sizeof(uint64_t), [](const void *a, const void *b) {
+                  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+                  return (x < y) ? -1 : (x > y) ? 1 : 0;
+              });
           }
 
           static bool HeapHas(uint64_t v) {
@@ -273,13 +275,20 @@ jobs:
           static uint8_t *gNames = nullptr;
           static int g_NamesOff = 0;
           static int g_BlockShift = 16;
+          static int g_LenShift = 6;
           static char gNameBuf[1024];
 
           static void **gChunks = nullptr;
           static int32_t gNum = 0;
 
-          /* FNameEntryHeader: bit0 = bIsWide, bity 6+ = dlugosc (shift 6, nie 1!) */
-          static inline int hdrLen(uint16_t h) { return (h & 1) ? -1 : (h >> 6); }
+          /* Naglowek FNameEntry: bit0 = bIsWide, dlugosc = h >> g_LenShift.
+             Na czesci buildow dlugosc jest w bitach 6+ (ProbeHash), na innych od bitu 1. */
+          static inline int lenOf(uint16_t h, int ls) {
+              if (h & 1) return -1;
+              int len = h >> ls;
+              if (len < 1 || len > 1000) return -1;
+              return len;
+          }
 
           static const char *NameEntry(int32_t idx) {
               if (!gNames || idx < 0) return nullptr;
@@ -287,8 +296,8 @@ jobs:
               int32_t off = idx & ((1 << g_BlockShift) - 1);
               uint64_t blk = r<uint64_t>((uint64_t)gNames + g_NamesOff + (uint64_t)block * 8);
               if (blk < 0x10000) return nullptr;
-              int len = hdrLen(r<uint16_t>(blk + off));
-              if (len < 1 || len > 1000) return nullptr;
+              int len = lenOf(r<uint16_t>(blk + off), g_LenShift);
+              if (len < 0) return nullptr;
               if (!mem_read(blk + off + 2, gNameBuf, (size_t)len)) return nullptr;
               gNameBuf[len] = 0;
               return gNameBuf;
@@ -305,26 +314,29 @@ jobs:
               return prop >= 3;
           }
 
-          static bool TryNames(uint64_t cand, int off, int shift) {
+          static bool TryNames(uint64_t cand, int off, int shift, int lenShift) {
               if (cand & 7) return false;
               uint8_t *prevN = gNames;
-              int prevO = g_NamesOff, prevS = g_BlockShift;
+              int prevO = g_NamesOff, prevS = g_BlockShift, prevL = g_LenShift;
               gNames = (uint8_t *)cand;
               g_NamesOff = off;
               g_BlockShift = shift;
+              g_LenShift = lenShift;
               if (NamesSane()) return true;
               gNames = prevN;
               g_NamesOff = prevO;
               g_BlockShift = prevS;
+              g_LenShift = prevL;
               return false;
           }
 
           static bool TrySlot(uint64_t slot) {
               if (slot & 7) return false;
-              if (TryNames(slot, 0, 16)) return true;
-              if (TryNames(slot, 0, 15)) return true;
-              if (TryNames(slot, 0, 14)) return true;
-              if (TryNames(slot, 0, 13)) return true;
+              static const int shifts[] = { 16, 15, 14, 13 };
+              static const int lens[] = { 6, 1 };
+              for (int li = 0; li < 2; li++)
+                  for (int si = 0; si < 4; si++)
+                      if (TryNames(slot, 0, shifts[si], lens[li])) return true;
               return false;
           }
 
@@ -333,7 +345,6 @@ jobs:
               if (!a) a = (uint64_t)sym("_GNames");
               if (!a) return false;
               uint64_t v = r<uint64_t>(a);
-              /* GNames to obiekt FNamePool: Blocks[] lezy ~0xD8 za baza */
               static const int offs[] = { 0xD8, 0x10, 0x08, 0x00, 0x18, 0x20, 0x28, 0x30, 0x48 };
               if (v >= 0x10000)
                   for (int i = 0; i < (int)(sizeof(offs) / sizeof(offs[0])); i++)
@@ -355,26 +366,32 @@ jobs:
               }
           }
 
-          static int cmpOrder(const void *a, const void *b) {
-              int x = *(const int *)a, y = *(const int *)b;
-              uint64_t sx = gSegs[x].e - gSegs[x].s, sy = gSegs[y].e - gSegs[y].s;
-              return (sx < sy) ? 1 : (sx > sy) ? -1 : 0;
-          }
-
-          static void buildOrder(int kindFilter) {
+          /* rosnaco po adresie; opcjonalnie tylko segmenty w zakresie rozmiaru */
+          static void buildOrder(int kindFilter, uint64_t minSize, uint64_t maxSize) {
               g_OrderN = 0;
-              for (int i = 0; i < gSegCount && g_OrderN < MAXSEG; i++)
-                  if (kindFilter < 0 || gSegKind[i] == kindFilter) g_Order[g_OrderN++] = i;
-              qsort(g_Order, (size_t)g_OrderN, sizeof(int), cmpOrder);
+              for (int i = 0; i < gSegCount && g_OrderN < MAXSEG; i++) {
+                  if (kindFilter >= 0 && gSegKind[i] != kindFilter) continue;
+                  uint64_t sz = gSegs[i].e - gSegs[i].s;
+                  if (sz < minSize || sz > maxSize) continue;
+                  g_Order[g_OrderN++] = i;
+              }
           }
 
-          /* Kotwica = adres wpisu "None": naglowek z dlugoscia 4 + "None\0".
-             Najmocniejsze: nastepny wpis to "ByteProperty" (dlugosc 12). */
+          /* Sprawdza, czy pod adresem jest wpis "None" (dowolny wariant naglowka) */
+          static bool IsNoneEntry(uint64_t t) {
+              uint8_t b[8];
+              if (!mem_read(t, b, 8)) return false;
+              uint16_t h = (uint16_t)(b[0] | (b[1] << 8));
+              if (lenOf(h, 6) != 4 && lenOf(h, 1) != 4) return false;
+              return !memcmp(b + 2, "None", 4);
+          }
+
+          /* Kotwica = adres wpisu "None"; mocna, gdy nastepny wpis to "ByteProperty" */
           static void ScanForAnchors(int kindFilter, time_t deadline) {
               const size_t CH = 4 << 20;
               uint8_t *buf = (uint8_t *)malloc(CH + 64);
               if (!buf) return;
-              buildOrder(kindFilter);
+              buildOrder(kindFilter, 0x10000, ANCH_MAX_SEG);
 
               for (int k = 0; k < g_OrderN; k++) {
                   int i = g_Order[k];
@@ -391,14 +408,13 @@ jobs:
                               if (buf[o + 1] != 'o' || buf[o + 2] != 'n' || buf[o + 3] != 'e' || buf[o + 4] != 0)
                                   continue;
                               uint16_t h = (uint16_t)(buf[o - 2] | (buf[o - 1] << 8));
-                              if (hdrLen(h) != 4) continue;
-                              pushAnchor(a + o, false);
+                              if (lenOf(h, 6) == 4 || lenOf(h, 1) == 4) pushAnchor(a + o, false);
                           } else if (c == 'B') {
                               if (o < 16 || memcmp(buf + o, "ByteProperty", 12)) continue;
                               uint16_t h2 = (uint16_t)(buf[o - 2] | (buf[o - 1] << 8));
-                              if (hdrLen(h2) != 12) continue;
+                              if (lenOf(h2, 6) != 12 && lenOf(h2, 1) != 12) continue;
                               uint16_t h1 = (uint16_t)(buf[o - 9] | (buf[o - 8] << 8));
-                              if (hdrLen(h1) != 4) continue;
+                              if (lenOf(h1, 6) != 4 && lenOf(h1, 1) != 4) continue;
                               if (memcmp(buf + o - 7, "None\0", 5)) continue;
                               pushAnchor(a + o - 9, true);
                           }
@@ -435,14 +451,38 @@ jobs:
               return false;
           }
 
+          /* Bezposrednio: slot, ktory wskazuje na wpis "None" - bez kotwic */
+          static bool DirectSlots(int kindFilter, time_t deadline) {
+              const size_t CH = 2 << 20;
+              uint8_t *buf = (uint8_t *)malloc(CH + 64);
+              if (!buf) return false;
+              buildOrder(kindFilter, 0, ANCH_MAX_SEG);
+              for (int k = 0; k < g_OrderN; k++) {
+                  int i = g_Order[k];
+                  for (uint64_t a = gSegs[i].s; a + 0x40 < gSegs[i].e; a += CH) {
+                      if (time(NULL) > deadline) { free(buf); return false; }
+                      size_t len = (size_t)((gSegs[i].e - a) < CH ? (gSegs[i].e - a) : CH);
+                      read_soft(a, buf, len);
+                      gScanned += len;
+                      size_t lim = len & ~(size_t)7;
+                      for (size_t o = 0; o + 8 <= lim; o += 8) {
+                          uint64_t v = *(uint64_t *)(buf + o);
+                          if (v & 0xF) continue;
+                          if (!HeapHas(v)) continue;
+                          if (!IsNoneEntry(v)) continue;
+                          g_RunTests++;
+                          if (TrySlot(a + o)) { free(buf); return true; }
+                      }
+                  }
+              }
+              free(buf);
+              return false;
+          }
+
           static bool TestSlotTarget(uint64_t slot) {
               uint64_t t = r<uint64_t>(slot);
               if (!HeapHas(t)) return false;
-              uint8_t b[8];
-              if (!mem_read(t, b, 8)) return false;
-              uint16_t h = (uint16_t)(b[0] | (b[1] << 8));
-              if (hdrLen(h) != 4) return false;
-              if (memcmp(b + 2, "None", 4)) return false;
+              if (!IsNoneEntry(t)) return false;
               g_RunTests++;
               return TrySlot(slot);
           }
@@ -451,7 +491,7 @@ jobs:
               const size_t CH = 2 << 20;
               uint8_t *buf = (uint8_t *)malloc(CH + 64);
               if (!buf) return false;
-              buildOrder(kindFilter);
+              buildOrder(kindFilter, 0, 0xFFFFFFFFULL);
               for (int k = 0; k < g_OrderN; k++) {
                   int i = g_Order[k];
                   for (uint64_t a = gSegs[i].s; a + 0x40 < gSegs[i].e; a += CH) {
@@ -476,7 +516,7 @@ jobs:
               uint8_t *buf = (uint8_t *)malloc(CH + 64);
               if (!buf) return false;
               int streak = 0;
-              buildOrder(kindFilter);
+              buildOrder(kindFilter, 0, 0xFFFFFFFFULL);
 
               for (int k = 0; k < g_OrderN; k++) {
                   int i = g_Order[k];
@@ -514,17 +554,21 @@ jobs:
               g_AnchorWeak = 0;
               g_RunTests = 0;
 
+              /* 1) bezposrednio po wskaznikach w __DATA - najtansze i najpewniejsze */
+              strcpy(g_Status, "direct");
+              if (DirectSlots(SK_IMAGE, t0 + 40)) return true;
+
               strcpy(g_Status, "names-img");
-              ScanForAnchors(SK_IMAGE, t0 + 20);
+              ScanForAnchors(SK_IMAGE, t0 + 60);
 
               if (g_AnchorStrong || g_AnchorWeak) {
                   hBuild();
                   strcpy(g_Status, "slots-img");
-                  if (ScanSlots(SK_IMAGE, t0 + 45)) return true;
+                  if (ScanSlots(SK_IMAGE, t0 + 80)) return true;
               }
 
               strcpy(g_Status, "names-heap");
-              ScanForAnchors(SK_HEAP, t0 + 240);
+              ScanForAnchors(SK_HEAP, t0 + 300);
 
               char b[64];
               snprintf(b, sizeof(b), "anch %d/%d", g_AnchorStrong, g_AnchorWeak);
@@ -533,12 +577,15 @@ jobs:
               if (g_AnchorStrong || g_AnchorWeak) {
                   hBuild();
                   strcpy(g_Status, "slots");
-                  if (ScanSlots(-1, t0 + 400)) return true;
+                  if (ScanSlots(-1, t0 + 440)) return true;
               }
 
+              strcpy(g_Status, "direct-heap");
+              if (DirectSlots(SK_HEAP, t0 + 560)) return true;
+
               strcpy(g_Status, "runs");
-              if (NamesByRuns(SK_HEAP, 24, t0 + 520)) return true;
-              if (NamesByRuns(SK_IMAGE, 8, t0 + 560)) return true;
+              if (NamesByRuns(SK_HEAP, 24, t0 + 640)) return true;
+              if (NamesByRuns(SK_IMAGE, 8, t0 + 680)) return true;
               return false;
           }
 
@@ -574,7 +621,6 @@ jobs:
               return true;
           }
 
-          /* FUObjectArray (4.23-4.26): ObjectChunks @ +0x10, MaxElements @ +0x20, NumElements @ +0x24 */
           static bool ObjectsFromSym(void) {
               uint64_t a = (uint64_t)sym("GObjects");
               if (!a) a = (uint64_t)sym("_GObjects");
@@ -596,25 +642,12 @@ jobs:
 
           static int g_ObjTries = 0;
 
-          static bool TryObjectSlot(uint64_t slot) {
-              uint64_t chunks = r<uint64_t>(slot);
-              if (chunks < 0x10000 || (chunks & 7)) return false;
-              g_ObjTries++;
-              static const int pairs[][2] = { { 0x10, 0x14 }, { 0x20, 0x24 }, { 0x08, 0x0C } };
-              for (int i = 0; i < 3; i++) {
-                  int32_t mc = r<int32_t>(slot + pairs[i][0]);
-                  int32_t ne = r<int32_t>(slot + pairs[i][1]);
-                  if (TryObjects(chunks, ne, mc)) return true;
-              }
-              return false;
-          }
-
           static bool FindObjectsGlobal(time_t deadline) {
               const size_t CH = 2 << 20;
               uint8_t *buf = (uint8_t *)malloc(CH + 64);
               if (!buf) return false;
               for (int pass = 0; pass < 2; pass++) {
-                  buildOrder(pass == 0 ? SK_IMAGE : SK_HEAP);
+                  buildOrder(pass == 0 ? SK_IMAGE : SK_HEAP, 0, 0xFFFFFFFFULL);
                   for (int k = 0; k < g_OrderN; k++) {
                       int i = g_Order[k];
                       for (uint64_t a = gSegs[i].s; a + 0x40 < gSegs[i].e; a += CH) {
@@ -646,7 +679,7 @@ jobs:
               const size_t PG = 0x1000;
               uint8_t *buf = (uint8_t *)malloc(PG + 64);
               if (!buf) return false;
-              buildOrder(SK_HEAP);
+              buildOrder(SK_HEAP, 0, 0xFFFFFFFFULL);
               for (int k = 0; k < g_OrderN; k++) {
                   int i = g_Order[k];
                   for (uint64_t a = gSegs[i].s; a + PG + 0x20 < gSegs[i].e; a += PG) {
