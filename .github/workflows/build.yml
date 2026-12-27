@@ -2468,4 +2468,3 @@ jobs:
         with:
           name: EzMenu
           path: EzMenu.dylib
-          artifact
