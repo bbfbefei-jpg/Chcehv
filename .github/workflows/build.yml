@@ -55,6 +55,8 @@ jobs:
                           FRotator():pitch(0),yaw(0),roll(0){}
                           FRotator(float p,float y,float r):pitch(p),yaw(y),roll(r){}
           };
+          struct Cfg { bool box=true,name=true,dist=true,aim=false; float smooth=0.35f,range=6000.f; };
+          static Cfg g_Cfg;
 
           static mach_port_t gTask=MACH_PORT_NULL;
           static bool g_MemInit=false;
@@ -62,7 +64,7 @@ jobs:
           static char g_Status[128]="start";
           static char g_Info[128]="";
           static bool g_Ready=false;
-          static int g_Dry=0;
+          static int g_Dry=0,g_EntN=0,g_EntN2=0;
           static float g_FOV=90;
           static FVector g_CL;
           static FRotator g_CR;
@@ -73,6 +75,7 @@ jobs:
           static uint64_t g_BestCh=0,g_GObjAddr=0;
           static int g_ObjLayout=0;
           static CGRect g_Bounds;
+          static int32_t off_POV=-1;
 
           static void ezlog(const char *fmt, ...) {
                           if(!gLog){
@@ -340,13 +343,6 @@ jobs:
                           uint64_t v=r<uint64_t>(a);
                           return v>=0x10000&&TryPoolPtr(v,time(NULL)+10);
           }
-          static bool IsNone(uint64_t t){
-                          uint8_t b[8];
-                          if(!mem_read(t,b,8)) return false;
-                          uint16_t h=(uint16_t)(b[0]|(b[1]<<8));
-                          if(lenOf(h,6)!=4&&lenOf(h,1)!=4) return false;
-                          return !memcmp(b+2,"None",4);
-          }
           static bool ScanSig(int f,time_t dl){
                           const size_t CH=2<<20;
                           uint8_t *b=(uint8_t*)malloc(CH+64);
@@ -601,9 +597,7 @@ jobs:
                           if(!mem_init()) return false;
                           if(!FindObjects()) return false;
                           if(!FindNames()) return false;
-                          char a[64];
-                          snprintf(a,sizeof(a),"OK n=%d",gNum);
-                          ezlog("sdk %s stride=0x%X",a,gStride);
+                          ezlog("sdk OK n=%d stride=0x%X",gNum,gStride);
                           return true;
           }
 
@@ -650,12 +644,9 @@ jobs:
                           if(!camLoc(o)) return false;
                           if(fov){
                                           float f=g_FOV;
-                                          if(off_CAM>=0){
-                                                          int32_t po=(int32_t)(g_CamMgr?off_CAM+0x10:-1);
-                                                          if(po>=0){
-                                                                          int32_t v=r<int32_t>(g_CamMgr+po);
-                                                                          if(v>100&&v<20000) f=(float)v/100.f;
-                                                          }
+                                          if(off_POV>=0){
+                                                          int32_t v=r<int32_t>(g_CamMgr+off_POV);
+                                                          if(v>100&&v<20000) f=(float)v/100.f;
                                           }
                                           if(f<40||f>130) f=90;
                                           *fov=f;
@@ -681,25 +672,6 @@ jobs:
                           if(fabsf(v.pitch)>89.9f) return false;
                           if(v.yaw<-0.1f||v.yaw>360.1f) return false;
                           if(o) *o=v;
-                          return true;
-          }
-          static float rotDiff(float a,float b){
-                          float d=fabsf(a-b);
-                          while(d>360) d-=360;
-                          if(d>180) d=360-d;
-                          return d;
-          }
-          static bool camVec(FRotator rot,FVector *o){
-                          float p=rot.pitch*0.0174533f,y=rot.yaw*0.0174533f;
-                          float cp=cosf(p);
-                          *o=FVector(cp*cosf(y),cp*sinf(y),sinf(p));
-                          return true;
-          }
-          static bool camFallback(FVector *o){
-                          if(!g_Pawn) return false;
-                          FVector l=PLocP(g_Pawn);
-                          if(!locSane(l)) return false;
-                          *o=FVector(l.x,l.y,l.z+60.f);
                           return true;
           }
           static uint64_t WorldFromOuter(uint64_t o){
@@ -783,20 +755,13 @@ jobs:
                           }
                           return -1;
           }
-          static bool listHasReal(void){
-                          for(int i=0;i<g_ActorN;i++){ int k=pawnRank(cls_name(g_ActorPawns[i])); if(k>=0&&k<=1) return true; }
-                          return false;
-          }
           static bool realPawnExists(void){
                           for(int i=0;i<g_ActorN;i++){ int k=pawnRank(cls_name(g_ActorPawns[i])); if(k>=0&&k<=2) return true; }
                           return false;
           }
           static bool sanePawns(void){
                           int n=0;
-                          for(int i=0;i<g_ActorN;i++){
-                                          if(!locSane(PLocP(g_ActorPawns[i]))) continue;
-                                          n++;
-                          }
+                          for(int i=0;i<g_ActorN;i++) if(locSane(PLocP(g_ActorPawns[i]))) n++;
                           g_SaneN=n;
                           return n>=1;
           }
@@ -900,11 +865,6 @@ jobs:
                                           if(find_ptr(pc,0x800,"PlayerState")>=0) b+=20;
                                           if(g_Pawn&&find_ptr(pc,0x800,"Pawn")>=0) b+=40;
                                           addCand2(cand,csc,coff,&n,pc,0,b);
-                          }
-                          if(n<2){
-                                          scanObjs([](uint64_t o){
-                                                          if(g_Idx.pcn<32&&strstr(cls_name(o)?cls_name(o):"","PlayerController")) g_Idx.pc[g_Idx.pcn++]=o;
-                                          },600000,time(NULL)+12);
                           }
                           int best=-1,bsc=-1000000;
                           for(int i=0;i<n;i++) if(csc[i]>bsc){ bsc=csc[i]; best=i; }
@@ -1053,20 +1013,6 @@ jobs:
                           g_ActorPawns[g_ActorN]=o; g_ActorRoot[g_ActorN]=findRootComp(o); g_ActorN++;
                           return true;
           }
-          static void refreshActors(void){
-                          if(!gChunks) return;
-                          g_ActorN=0;
-                          for(int i=0;i<g_Idx.pcn;i++){}
-                          int lim=gNum<120000?gNum:120000;
-                          for(int i=0;i<lim;i++){
-                                          uint64_t o=obj_at(i);
-                                          if(!o) continue;
-                                          if(!ObjShape(o)) continue;
-                                          if(pawnRank(cls_name(o))<0) continue;
-                                          addPawn(o);
-                          }
-                          sortByRank();
-          }
           static void scanPawnsGlobal(void){
                           g_ActorN=0;
                           scanObjs([](uint64_t o){
@@ -1079,7 +1025,6 @@ jobs:
           }
           static void refreshActorsFast(void){
                           g_ActorN=0;
-                          for(int i=0;i<g_ActorN;i++){}
                           scanObjs([](uint64_t o){
                                           if(g_ActorN>=256) return;
                                           if(pawnRank(cls_name(o))<0) return;
@@ -1088,7 +1033,6 @@ jobs:
                           sortByRank();
           }
           static void saveLoc(int32_t o){ off_LOC=o; [[NSUserDefaults standardUserDefaults] setInteger:o forKey:@"ez.loc"]; }
-          static void dropLoc(void){ off_LOC=-1; [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"ez.loc"]; }
           static void loadLocCache(void){
                           NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
                           if(off_LOC<0&&[d objectForKey:@"ez.loc"]) off_LOC=(int32_t)[d integerForKey:@"ez.loc"];
@@ -1117,11 +1061,13 @@ jobs:
                           return true;
           }
           static int32_t locFromCam(void){
-                          FVector cam;
-                          if(!camLocFresh(&cam,nullptr)) return -1;
+                          if(!g_CamMgr||off_CAM<0) return -1;
+                          uint64_t ca=g_CamMgr+off_CAM;
+                          FVector cam=r<FVector>(ca);
+                          if(!locSane(cam)) return -1;
                           int32_t best=-1; float bd=1e9f;
                           for(uint32_t o=0x100;o<0x300;o+=8){
-                                          FVector v=r<FVector>(cam+o);
+                                          FVector v=r<FVector>(ca+o);
                                           if(!locSane(v)) continue;
                                           float dx=fabsf(v.x-cam.x),dy=fabsf(v.y-cam.y),dz=v.z-cam.z;
                                           if(dx>200||dy>200) continue;
@@ -1172,24 +1118,6 @@ jobs:
                           g_GS=0;
                           for(int i=0;i<g_Idx.gsn;i++) if(cls_has(g_Idx.gs[i],"GameState")){ g_GS=g_Idx.gs[i]; return; }
           }
-          static bool namePlausible(const char *s){
-                          if(!s||!s[0]) return false;
-                          for(int i=0;s[i];i++){
-                                          unsigned char c=(unsigned char)s[i];
-                                          if(c<32||c>126) return false;
-                          }
-                          return strlen(s)<32;
-          }
-          static void findNameOff(void){
-                          if(!g_Pawn) return;
-                          for(uint32_t o=0x300;o<0xA00;o+=8){
-                                          uint64_t v=r<uint64_t>(g_Pawn+o);
-                                          if(v<0x10000) continue;
-                                          const char *c=cls_name(v);
-                                          if(!c||!strstr(c,"PlayerState")) continue;
-                                          off_PSPAWN=(int32_t)o; return;
-                          }
-          }
           static bool povAt(uint64_t mg,int32_t *po){
                           for(uint32_t o=0x8;o<0x200;o+=4){
                                           int32_t v=r<int32_t>(mg+o);
@@ -1197,11 +1125,33 @@ jobs:
                           }
                           return false;
           }
+          static void discoverCamOff(uint64_t mg){
+                          if(off_CAM>=0) return;
+                          FVector pl=PLocP(g_Pawn);
+                          bool hp=locSane(pl);
+                          for(uint32_t o=0x8;o<0x600;o+=8){
+                                          FVector v=r<FVector>(mg+o);
+                                          if(!locSane(v)) continue;
+                                          if(hp&&fabsf(v.z-pl.z)>400.f) continue;
+                                          if(hp&&(v-pl).len()>600.f) continue;
+                                          off_CAM=(int32_t)o; return;
+                          }
+          }
+          static void discoverPovOff(uint64_t mg){
+                          if(off_POV>=0||off_CAM<0) return;
+                          for(uint32_t o=(uint32_t)off_CAM;o<(uint32_t)off_CAM+0x80;o+=4){
+                                          int32_t v=r<int32_t>(mg+o);
+                                          if(v>100&&v<20000){ off_POV=(int32_t)o; return; }
+                          }
+          }
           static uint64_t camMgrFromIndex(void){
                           for(int i=0;i<g_Idx.cmn;i++){
                                           uint64_t m=g_Idx.cm[i];
                                           if(!m||(m&7)||!HeapHas(m)) continue;
-                                          if(camLoc(&(FVector&)*(FVector*)&g_CL)) return m;
+                                          uint64_t old=g_CamMgr; g_CamMgr=m;
+                                          bool ok=camLoc(nullptr);
+                                          g_CamMgr=old;
+                                          if(ok) return m;
                           }
                           return 0;
           }
@@ -1233,21 +1183,15 @@ jobs:
                           if(!m) m=camMgrFresh();
                           if(!m) return false;
                           g_CamMgr=m;
-                          if(off_CAM<0){
-                                          FVector cam;
-                                          if(!camLocFresh(&cam,nullptr)) return false;
-                          }
-                          int32_t po=-1;
-                          if(off_CAM>=0&&povAt(g_CamMgr,&po)) ezlog("kamera z indeksu pov=%d",r<int32_t>(g_CamMgr+po));
+                          if(off_CAM<0) discoverCamOff(m);
+                          if(off_CAM<0){ g_CamMgr=0; return false; }
+                          if(off_POV<0) discoverPovOff(m);
+                          ezlog("kamera off=%d povOff=%d",off_CAM,off_POV);
                           return camLoc(nullptr);
           }
           static void FAIL(const char *r2){
                           snprintf(g_Status,sizeof(g_Status),"FAIL %s",r2);
                           ezlog("FAIL %s",r2);
-          }
-          static void dumpDiag(void){
-                          ezlog("off LPC=%d cam=%d rot=%d psp=%d psn=%d root=%d loc=%d act=%d pawns=%d lvl=%p",
-                                          off_LPC,off_CAM,off_ROT,off_PSP,off_PSN,off_ROOT,off_LOC,off_LACT,g_ActorN,(void*)g_Level);
           }
           static void resolve(void){
                           if(!gChunks&&!sdk_init()){ FAIL("sdk"); return; }
@@ -1261,26 +1205,21 @@ jobs:
                           if(!g_PC||!PCOk(g_PC)) findLocalPC();
                           resolveCam();
                           pickGS();
-                          if(g_World&&off_WGS<0) off_WGS=find_ptr(g_World,0x1000,"GameState");
                           ensureWorld();
                           findLevel();
-                          if(off_LOC<0) discoverLoc();
-                          if(off_LOC<0) discoverLoc();
-                          if(!g_PC) FAIL("pc");
-                          else if(!g_CamMgr) FAIL("cam");
+                          if(off_LOC<0){ discoverLoc(); }
+                          guessPSPawnOff();
+                          if(!g_CamMgr) FAIL("cam");
                           else if(off_LOC<0) FAIL("loc");
                           else g_Ready=true;
-                          g_Ready=true;
-                          ezlog("off LPC=%d cam=%d rot=%d psp=%d psn=%d root=%d loc=%d act=%d pawns=%d",
-                                          off_LPC,off_CAM,off_ROT,off_PSP,off_PSN,off_ROOT,off_LOC,off_LACT,g_ActorN);
+                          ezlog("off LPC=%d cam=%d rot=%d psp=%d psn=%d root=%d loc=%d act=%d pawns=%d lvl=%p",
+                                          off_LPC,off_CAM,off_ROT,off_PSP,off_PSN,off_ROOT,off_LOC,off_LACT,g_ActorN,(void*)g_Level);
                           if(g_ActorN<8) scanPawnsGlobal(); else refreshActorsFast();
-                          if(!g_Level) snprintf(g_Status,sizeof(g_Status),"OK act=%d pawn=%d",off_LACT,g_ActorN);
-                          else snprintf(g_Status,sizeof(g_Status),"OK act=%d pawn=%d lvl=%p",off_LACT,g_ActorN,(void*)g_Level);
+                          snprintf(g_Status,sizeof(g_Status),"OK act=%d pawn=%d lvl=%p",off_LACT,g_ActorN,(void*)g_Level);
           }
 
           struct Ent { uint64_t p; float dist; float x1,y1,x2,y2; char lb[32]; bool ok; };
           static Ent g_Ent[256];
-          static int g_EntN2=0;
           static bool W2S(FVector wp,CGPoint *out){
                           FVector cam; float fov;
                           if(!camLocFresh(&cam,&fov)) return false;
@@ -1329,7 +1268,7 @@ jobs:
           }
           static void buildEnts(void){
                           uint64_t list[256],ps[256]; int n=0;
-                          g_EntN2=0;
+                          g_EntN2=0; g_EntN=0;
                           if(!g_Ready) return;
                           Collect(list,ps,&n);
                           FVector cam;
@@ -1339,7 +1278,7 @@ jobs:
                                           if(!locSane(bs)) continue;
                                           float d=(bs-cam).len();
                                           if(d>12000.f) continue;
-                                          CGPoint a,b,c;
+                                          CGPoint a,b;
                                           FVector top(bs.x,bs.y,bs.z+90.f);
                                           if(!W2S(bs,&a)||!W2S(top,&b)) continue;
                                           Ent *e=&g_Ent[g_EntN2];
@@ -1347,9 +1286,7 @@ jobs:
                                           e->x1=b.x; e->y1=b.y; e->x2=a.x; e->y2=a.y;
                                           if(e->x2<e->x1){ float t=e->x1; e->x1=e->x2; e->x2=t; }
                                           if(e->y2<e->y1){ float t=e->y1; e->y1=e->y2; e->y2=t; }
-                                          float w=e->x2-e->x1;
-                                          if(w<4) w=4;
-                                          e->x2=e->x1+w;
+                                          if(e->x2-e->x1<4) e->x2=e->x1+4;
                                           snprintf(e->lb,sizeof(e->lb),"%.0fm",d);
                                           g_EntN2++;
                                           if(g_EntN2>=256) break;
@@ -1357,7 +1294,7 @@ jobs:
                           g_EntN=g_EntN2;
           }
           static void aimTick(void){
-                          if(!g_Cfg.aim||!g_Ready||g_EntN2<1) return;
+                          if(!g_Cfg.aim||!g_Ready||g_EntN2<1||!g_PC) return;
                           FVector cam;
                           if(!camLocFresh(&cam,nullptr)) return;
                           FRotator cur;
@@ -1366,7 +1303,7 @@ jobs:
                           for(int i=0;i<g_EntN2;i++){
                                           Ent *e=&g_Ent[i];
                                           if(e->dist>g_Cfg.range) continue;
-                                          float cx=(e->x1+e->x2)*0.5f,cy=e->y1+ (e->y2-e->y1)*0.2f;
+                                          float cx=(e->x1+e->x2)*0.5f,cy=e->y1+(e->y2-e->y1)*0.2f;
                                           float dx=cx-g_Bounds.size.width*0.5f,dy=cy-g_Bounds.size.height*0.5f;
                                           float dd=sqrtf(dx*dx+dy*dy);
                                           if(dd<bd){ bd=dd; best=e; }
@@ -1385,14 +1322,11 @@ jobs:
                           while(dy2>180) dy2-=360;
                           while(dy2<-180) dy2+=360;
                           if(fabsf(dp)<0.5f&&fabsf(dy2)<0.5f) return;
-                          float s=g_Cfg.smooth;
                           if(off_ROT>=0){
-                                          wr<float>(g_PC+off_ROT,cur.pitch+dp*s);
-                                          wr<float>(g_PC+off_ROT+4,cur.yaw+dy2*s);
+                                          wr<float>(g_PC+off_ROT,cur.pitch+dp*g_Cfg.smooth);
+                                          wr<float>(g_PC+off_ROT+4,cur.yaw+dy2*g_Cfg.smooth);
                           }
           }
-          struct Cfg { bool box=true,name=true,dist=true,aim=false,line=false; float smooth=0.35f,range=6000.f; };
-          static Cfg g_Cfg;
 
           @interface EspLayer : UIView
           @end
@@ -1437,7 +1371,7 @@ jobs:
           static PassView *g_View=nil;
           static CADisplayLink *g_Link=nil;
           static void tick(void){
-                          g_Bounds=g_View.bounds;
+                          if(g_View) g_Bounds=g_View.bounds;
                           if(!g_Ready) resolve();
                           [g_View.esp setNeedsDisplay];
                           aimTick();
@@ -1448,7 +1382,7 @@ jobs:
                           for(UIScene *sc in UIApplication.sharedApplication.connectedScenes)
                                           if([sc isKindOfClass:[UIWindowScene class]])
                                                           for(UIWindow *x in ((UIWindowScene*)sc).windows) if(x.isKeyWindow) w=x;
-                          if(!w) w=UIApplication.sharedApplication.keyWindow;
+                          if(!w&&UIApplication.sharedApplication.windows.count) w=UIApplication.sharedApplication.windows.firstObject;
                           if(!w) return;
                           if(!g_View){
                                           g_View=[[PassView alloc] initWithFrame:w.bounds];
@@ -1487,7 +1421,6 @@ jobs:
             -dynamiclib -install_name @executable_path/EzMenu.dylib \
             EzMenu.mm -o EzMenu.dylib
           file EzMenu.dylib
-          grep -c "buildEnts" EzMenu.mm
       - uses: actions/upload-artifact@v4
         with:
           name: EzMenu
