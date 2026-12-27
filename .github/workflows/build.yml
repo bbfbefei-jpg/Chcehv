@@ -936,6 +936,46 @@ jobs:
               if(bestO){ g_GS=bestO; off_GSPS=bestF; }
           }
 
+          static bool povAt(uint64_t mg,int32_t *po){
+              int32_t cand[12]; int cn=0;
+              for(uint32_t o=0;o<0x2000&&cn<12;o+=4){
+                  float f=r<float>(mg+o+0x28);
+                  if(f<40||f>130) continue;
+                  FVector l=r<FVector>(mg+o+0x10);
+                  if(!l.ok()) continue;
+                  float p=r<float>(mg+o+0x1C), y=r<float>(mg+o+0x20), ro=r<float>(mg+o+0x24);
+                  if(p<-90||p>90||y<-180||y>180) continue;
+                  if(fabsf(ro)>0.5f) continue;
+                  cand[cn++]=(int32_t)o;
+              }
+              for(int i=0;i<cn&&i<3;i++){
+                  float f=r<float>(mg+cand[i]+0x28);
+                  usleep(20000);
+                  float f2=r<float>(mg+cand[i]+0x28);
+                  if(fabsf(f2-f)>1.5f) continue;
+                  *po=cand[i];
+                  return true;
+              }
+              return false;
+          }
+
+          static bool camMgrScan(void){
+              if(!g_PC) return false;
+              int tries=0;
+              for(uint32_t o=0;o<0x2000&&tries<24;o+=8){
+                  uint64_t p=r<uint64_t>(g_PC+o);
+                  if(p<0x10000||(p&7)||!HeapHas(p)) continue;
+                  if(!cls_name(p)) continue;
+                  tries++;
+                  int32_t po=-1;
+                  if(!povAt(p,&po)) continue;
+                  off_CAMM=(int32_t)o; off_CAM=po;
+                  ezlog("kamera po POV off=%d pov=%d",off_CAMM,off_CAM);
+                  return true;
+              }
+              return false;
+          }
+
           static bool camMgrFromPC(void){
               if(!g_PC) return false;
               uint64_t cand=0, anyCam=0;
@@ -970,7 +1010,7 @@ jobs:
               if(!mem_init()){ g_Fails++; FAIL("brak dostepu do pamieci"); }
               if(!sdk_init()){ g_Fails++; g_Resolving=false; return; }
 
-              if(g_Ready&&time(NULL)-g_IdxTime>60) buildIndex();
+              if((g_Idx.cmn==0&&time(NULL)-g_IdxTime>20)||(g_Ready&&time(NULL)-g_IdxTime>60)) buildIndex();
               if(g_Idx.pcn==0&&g_Idx.lpn==0&&g_Idx.gsn==0&&g_Idx.psn==0){
                   strcpy(g_Status,"indeks");
                   buildIndex();
@@ -1020,35 +1060,24 @@ jobs:
               strcpy(g_Status,"kamera");
               if(off_CAMM<0) camMgrFromPC();
               if(off_CAMM<0) off_CAMM=find_ptr(g_PC,0x2000,"CameraManager");
-              if(off_CAMM<0){ g_Fails++; FAIL("brak PlayerCameraManager"); }
-              uint64_t mg=r<uint64_t>(g_PC+off_CAMM);
-              if(mg<0x10000){ g_Fails++; FAIL("pusty PlayerCameraManager"); }
-
-              if(off_CAM<0){
-                  int32_t cand[12]; int cn=0;
-                  for(uint32_t o=0;o<0x2000&&cn<12;o+=4){
-                      float f=r<float>(mg+o+0x28);
-                      if(f<40||f>130) continue;
-                      FVector l=r<FVector>(mg+o+0x10);
-                      if(!l.ok()) continue;
-                      float p=r<float>(mg+o+0x1C), y=r<float>(mg+o+0x20);
-                      if(p<-90||p>90||y<-180||y>180) continue;
-                      cand[cn++]=(int32_t)o;
-                  }
-                  for(int i=0;i<cn;i++){
-                      float f=r<float>(mg+cand[i]+0x28);
-                      usleep(20000);
-                      float f2=r<float>(mg+cand[i]+0x28);
-                      if(fabsf(f2-f)>1.5f) continue;
-                      off_CAM=cand[i];
-                      break;
-                  }
+              if(off_CAMM<0) camMgrScan();
+              uint64_t mg=0;
+              if(off_CAMM>=0){
+                  mg=r<uint64_t>(g_PC+off_CAMM);
+                  if(mg<0x10000) off_CAMM=-1;
               }
-              if(off_CAM<0){ g_Fails++; FAIL("nie znaleziono POV kamery"); }
-              FVector cam=r<FVector>(mg+off_CAM+0x10);
-              if(!cam.ok()){ g_Fails++; FAIL("kamera ma zle dane"); }
+              if(off_CAMM>=0&&off_CAM<0){
+                  int32_t po=-1;
+                  if(povAt(mg,&po)) off_CAM=po;
+              }
+              FVector cam;
+              if(off_CAM>=0&&mg){
+                  cam=r<FVector>(mg+off_CAM+0x10);
+                  if(!cam.ok()) off_CAM=-1;
+              }
+              if(off_CAM<0) ezlog("brak kamery cm=%d pc=%d",g_Idx.cmn,g_Idx.pcn);
 
-              if(g_Pawn&&off_LOC<0){
+              if(g_Pawn&&off_LOC<0&&off_CAM>=0){
                   if(off_ROOT<0) off_ROOT=find_ptr(g_Pawn,0x800,"SceneComponent");
                   if(off_ROOT>=0){
                       uint64_t rt=r<uint64_t>(g_Pawn+off_ROOT);
@@ -1064,23 +1093,35 @@ jobs:
                       }
                   }
               }
-              if(g_Pawn&&off_LOC>=0){
+              if(g_Pawn&&off_LOC>=0&&off_CAM>=0){
                   FVector pl=PLoc(g_Pawn);
                   if(!pl.ok()||(pl-cam).len()>400){
                       off_CAM=-1; off_LOC=-1;
                       g_Fails++;
-                      FAIL("kamera daleko od gracza");
+                      ezlog("kamera daleko od gracza");
                   }
               }
 
-              if(off_ROT<0){
+              if(off_ROT<0&&off_CAM>=0){
                   FRotator cr=r<FRotator>(mg+off_CAM+0x1C);
                   for(uint32_t o=0;o<0x800;o+=4){
                       float p=r<float>(g_PC+o), y=r<float>(g_PC+o+4);
                       if(fabsf(p-cr.pitch)<4&&fabsf(y-cr.yaw)<4){ off_ROT=(int32_t)o; break; }
                   }
               }
-              if(off_ROT<0){ g_Fails++; FAIL("nie znaleziono ControlRotation"); }
+              if(off_ROT<0&&g_Pawn&&off_ROOT>=0&&off_LOC>=0){
+                  uint64_t rt=r<uint64_t>(g_Pawn+off_ROOT);
+                  if(rt>0x10000){
+                      FRotator rr=r<FRotator>(rt+off_LOC+0xC);
+                      if(rr.pitch>=-90&&rr.pitch<=90&&rr.yaw>=-180&&rr.yaw<=180){
+                          for(uint32_t o=0;o<0x800;o+=4){
+                              float p=r<float>(g_PC+o), y=r<float>(g_PC+o+4);
+                              if(fabsf(p-rr.pitch)<3&&fabsf(y-rr.yaw)<3){ off_ROT=(int32_t)o; break; }
+                          }
+                      }
+                  }
+              }
+              if(off_ROT<0) ezlog("brak ControlRotation");
 
               ezlog("off LPC=%d pcp=%d pcps=%d cam=%d rot=%d gsarr=%d psp=%d psn=%d root=%d loc=%d",
                       off_LPC,off_PCP,off_PCPS,off_CAM,off_ROT,off_GSPS,off_PSP,off_PSN,off_ROOT,off_LOC);
@@ -1089,6 +1130,7 @@ jobs:
               g_Resolving=false;
               g_LastErr[0]=0;
               if(!g_Pawn) strcpy(g_Status,"OK - czekam na pawna");
+              else if(off_CAM<0) strcpy(g_Status,"OK - bez kamery");
               else if(!g_GS&&g_Idx.psn==0) strcpy(g_Status,"OK - brak listy graczy");
               else strcpy(g_Status,"OK");
               ezlog("--- OK");
@@ -1228,11 +1270,18 @@ jobs:
               Collect(ls,st,&n);
 
               if(!Cam()){
-                  if(!g_Pawn||off_ROT<0) return;
+                  if(!g_Pawn) return;
                   FVector l=PLoc(g_Pawn);
                   if(!l.ok()) return;
+                  FRotator rr;
+                  if(off_ROOT>=0&&off_LOC>=0){
+                      uint64_t rt=r<uint64_t>(g_Pawn+off_ROOT);
+                      if(rt>0x10000) rr=r<FRotator>(rt+off_LOC+0xC);
+                  }
+                  if(rr.pitch<-90||rr.pitch>90||rr.yaw<-180||rr.yaw>180) rr=FRotator{0,0,0};
+                  if(off_ROT>=0) rr=r<FRotator>(g_PC+off_ROT);
                   g_CL=FVector(l.x,l.y,l.z+65);
-                  g_CR=r<FRotator>(g_PC+off_ROT);
+                  g_CR=rr;
                   g_FOV=80;
               }
 
@@ -1472,7 +1521,7 @@ jobs:
               [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
               UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-              t.text=@"EZFN 12.61.0 fix17";
+              t.text=@"EZFN 12.61.0 fix18";
               t.textColor=UIColor.whiteColor;
               t.font=[UIFont boldSystemFontOfSize:15];
               t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
