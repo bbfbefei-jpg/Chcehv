@@ -838,7 +838,7 @@ jobs:
               return 0;
           }
 
-          struct Idx { uint64_t gi[6]; int gin; uint64_t lp[16]; int lpn; uint64_t pc[32]; int pcn; uint64_t gs[16]; int gsn; uint64_t ps[64]; int psn; uint64_t wo[8]; int won; };
+          struct Idx { uint64_t gi[6]; int gin; uint64_t lp[16]; int lpn; uint64_t cm[16]; int cmn; uint64_t pc[32]; int pcn; uint64_t gs[16]; int gsn; uint64_t ps[64]; int psn; uint64_t wo[8]; int won; };
           static Idx g_Idx;
           static void buildIndex(void){
               memset(&g_Idx,0,sizeof(g_Idx));
@@ -849,12 +849,13 @@ jobs:
                   if(!c||is_cdo(o)) return;
                   if(g_Idx.gin<6&&(strstr(c,"GameInstance")||(strstr(c,"Instance")&&!strstr(c,"Module")&&!strstr(c,"Subsystem")))){ g_Idx.gi[g_Idx.gin++]=o; return; }
                   if(g_Idx.lpn<16&&strstr(c,"LocalPlayer")&&!strstr(c,"Settings")){ g_Idx.lp[g_Idx.lpn++]=o; return; }
+                  if(g_Idx.cmn<16&&strstr(c,"CameraManager")){ g_Idx.cm[g_Idx.cmn++]=o; return; }
                   if(g_Idx.pcn<32&&strstr(c,"PlayerController")){ g_Idx.pc[g_Idx.pcn++]=o; return; }
                   if(g_Idx.gsn<16&&strstr(c,"GameState")){ g_Idx.gs[g_Idx.gsn++]=o; return; }
                   if(g_Idx.psn<64&&strstr(c,"PlayerState")){ g_Idx.ps[g_Idx.psn++]=o; return; }
                   if(g_Idx.won<8&&strstr(c,"World")&&!strstr(c,"Settings")&&!strstr(c,"Subsystem")&&!strstr(c,"Data")){ g_Idx.wo[g_Idx.won++]=o; return; }
               },3000000,time(NULL)+45);
-              ezlog("idx gi=%d lp=%d pc=%d gs=%d ps=%d w=%d",g_Idx.gin,g_Idx.lpn,g_Idx.pcn,g_Idx.gsn,g_Idx.psn,g_Idx.won);
+              ezlog("idx gi=%d lp=%d cm=%d pc=%d gs=%d ps=%d w=%d",g_Idx.gin,g_Idx.lpn,g_Idx.cmn,g_Idx.pcn,g_Idx.gsn,g_Idx.psn,g_Idx.won);
               snprintf(g_Info,sizeof(g_Info),"pc=%d ps=%d gs=%d",g_Idx.pcn,g_Idx.psn,g_Idx.gsn);
           }
 
@@ -889,11 +890,11 @@ jobs:
                   uint64_t o=g_Idx.pc[i];
                   if(!withPS&&find_ptr(o,0x1000,"PlayerState")>=0) withPS=o;
                   if(!withLP&&find_ptr(o,0x1000,"LocalPlayer")>=0) withLP=o;
-                  if(!withCam&&find_ptr(o,0x1000,"PlayerCameraManager")>=0) withCam=o;
+                  if(!withCam&&find_ptr(o,0x2000,"CameraManager")>=0) withCam=o;
               }
-              if(withLP) g_PC=withLP;
+              if(withCam) g_PC=withCam;
+              else if(withLP) g_PC=withLP;
               else if(withPS) g_PC=withPS;
-              else if(withCam) g_PC=withCam;
               else if(g_Idx.pcn) g_PC=g_Idx.pc[0];
           }
 
@@ -933,6 +934,24 @@ jobs:
                   }
               }
               if(bestO){ g_GS=bestO; off_GSPS=bestF; }
+          }
+
+          static bool camMgrFromPC(void){
+              if(!g_PC) return false;
+              uint64_t cand=0, anyCam=0;
+              for(int i=0;i<g_Idx.cmn;i++){
+                  uint64_t o=g_Idx.cm[i];
+                  if(o<0x10000) continue;
+                  uint64_t ou=r<uint64_t>(o+0x20);
+                  if(ou==g_PC){ cand=o; break; }
+                  if(!anyCam&&ou>0x10000&&cls_has(ou,"PlayerController")) anyCam=o;
+              }
+              if(!cand) cand=anyCam;
+              if(!cand) return false;
+              for(uint32_t o=0;o<0x2000;o+=8){
+                  if(r<uint64_t>(g_PC+o)==cand){ off_CAMM=(int32_t)o; return true; }
+              }
+              return false;
           }
 
           #define FAIL(m) do { strcpy(g_Status,m); snprintf(g_LastErr,sizeof(g_LastErr),"%s",m); ezlog("fail %s",m); g_Resolving=false; return; } while(0)
@@ -999,23 +1018,29 @@ jobs:
               if(g_World&&off_WGS<0) off_WGS=find_ptr(g_World,0x1000,"GameState");
 
               strcpy(g_Status,"kamera");
-              if(off_CAMM<0) off_CAMM=find_ptr(g_PC,0x1000,"PlayerCameraManager");
+              if(off_CAMM<0) camMgrFromPC();
+              if(off_CAMM<0) off_CAMM=find_ptr(g_PC,0x2000,"CameraManager");
               if(off_CAMM<0){ g_Fails++; FAIL("brak PlayerCameraManager"); }
               uint64_t mg=r<uint64_t>(g_PC+off_CAMM);
               if(mg<0x10000){ g_Fails++; FAIL("pusty PlayerCameraManager"); }
 
               if(off_CAM<0){
-                  for(uint32_t o=0;o<0x300;o+=4){
+                  int32_t cand[12]; int cn=0;
+                  for(uint32_t o=0;o<0x2000&&cn<12;o+=4){
                       float f=r<float>(mg+o+0x28);
                       if(f<40||f>130) continue;
                       FVector l=r<FVector>(mg+o+0x10);
                       if(!l.ok()) continue;
                       float p=r<float>(mg+o+0x1C), y=r<float>(mg+o+0x20);
                       if(p<-90||p>90||y<-180||y>180) continue;
+                      cand[cn++]=(int32_t)o;
+                  }
+                  for(int i=0;i<cn;i++){
+                      float f=r<float>(mg+cand[i]+0x28);
                       usleep(20000);
-                      float f2=r<float>(mg+o+0x28);
+                      float f2=r<float>(mg+cand[i]+0x28);
                       if(fabsf(f2-f)>1.5f) continue;
-                      off_CAM=(int32_t)o;
+                      off_CAM=cand[i];
                       break;
                   }
               }
@@ -1447,7 +1472,7 @@ jobs:
               [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
               UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-              t.text=@"EZFN 12.61.0 fix16";
+              t.text=@"EZFN 12.61.0 fix17";
               t.textColor=UIColor.whiteColor;
               t.font=[UIFont boldSystemFontOfSize:15];
               t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
