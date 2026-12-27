@@ -917,6 +917,61 @@ jobs:
               else if(g_Idx.pcn) g_PC=g_Idx.pc[0];
           }
 
+          static bool pcFromPawnPath(uint64_t ps,uint64_t *pcOut,int32_t *pcps,int32_t *psp){
+              int32_t pw=find_ptr(ps,0x1000,"Pawn");
+              if(pw<0) return false;
+              uint64_t wv=r<uint64_t>(ps+pw);
+              if(wv<0x10000||(wv&7)||!cls_has(wv,"Pawn")) return false;
+              int32_t pc=find_ptr(wv,0x1000,"PlayerController");
+              if(pc<0) return false;
+              uint64_t pv=r<uint64_t>(wv+pc);
+              if(pv<0x10000||(pv&7)||!cls_has(pv,"PlayerController")) return false;
+              int32_t a=find_ptr(pv,0x1000,"PlayerState");
+              if(a<0) return false;
+              *pcOut=pv; *pcps=a; *psp=pw;
+              return true;
+          }
+
+          static bool findLocalPC(void){
+              if(!gChunks) return false;
+              uint64_t cand[32]; int32_t cps[32]; int n=0;
+              scanObjs([&](uint64_t o){
+                  if(n>=32) return;
+                  if(o<0x10000||(o&7)) return;
+                  if(!cls_has(o,"PlayerController")) return;
+                  cand[n]=o; cps[n]=find_ptr(o,0x1000,"PlayerState"); n++;
+              },3000000,time(NULL)+30);
+              ezlog("findLocalPC cand=%d",n);
+              int fb=-1; int32_t fbps=-1;
+              for(int i=0;i<n;i++){
+                  if(cps[i]<0) continue;
+                  uint64_t p=r<uint64_t>(cand[i]+cps[i]);
+                  if(p<0x10000||!cls_has(p,"PlayerState")) continue;
+                  int32_t pw=find_ptr(p,0x1000,"Pawn");
+                  if(pw>=0){
+                      uint64_t wv=r<uint64_t>(p+pw);
+                      if(wv>0x10000&&cls_has(wv,"Pawn")){
+                          g_PC=cand[i]; off_PCPS=cps[i]; off_PSP=pw;
+                          return true;
+                      }
+                  }
+                  if(fb<0){ fb=i; fbps=cps[i]; }
+              }
+              if(fb>=0){ g_PC=cand[fb]; off_PCPS=fbps; return true; }
+
+              for(int i=0;i<g_Idx.psn;i++){
+                  uint64_t ps=g_Idx.ps[i];
+                  if(ps<0x10000) continue;
+                  uint64_t pc; int32_t a=0,b=0;
+                  if(pcFromPawnPath(ps,&pc,&a,&b)){
+                      g_PC=pc; off_PCPS=a; off_PSP=b;
+                      ezlog("pc z PS i=%d",i);
+                      return true;
+                  }
+              }
+              return false;
+          }
+
           static uint64_t anyPS(void){
               if(off_PCPS>=0&&g_PC){
                   uint64_t p=r<uint64_t>(g_PC+off_PCPS);
@@ -1047,7 +1102,7 @@ jobs:
               if(!mem_init()){ g_Fails++; FAIL("brak dostepu do pamieci"); }
               if(!sdk_init()){ g_Fails++; g_Resolving=false; return; }
 
-              if((g_Idx.cmn==0&&time(NULL)-g_IdxTime>20)||(g_Ready&&time(NULL)-g_IdxTime>60)) buildIndex();
+              if((!g_Ready&&time(NULL)-g_IdxTime>20)||(g_Ready&&time(NULL)-g_IdxTime>60)) buildIndex();
               if(g_Idx.pcn==0&&g_Idx.lpn==0&&g_Idx.gsn==0&&g_Idx.psn==0){
                   strcpy(g_Status,"indeks");
                   buildIndex();
@@ -1058,27 +1113,19 @@ jobs:
                   }
               }
 
-              if(!g_PC||!cls_has(g_PC,"PlayerController")){
-                  g_PC=0;
+              if(!g_PC||!cls_has(g_PC,"PlayerController")||off_PCPS<0){
+                  g_PC=0; off_PCPS=-1; off_PSP=-1;
                   strcpy(g_Status,"szukam gracza");
-                  pickPC();
-              }
-              if(!g_PC){
-                  g_Fails++;
-                  char dg[96];
-                  snprintf(dg,sizeof(dg),"brak PlayerController (pc=%d)",g_Idx.pcn);
-                  FAIL(dg);
+                  if(!findLocalPC()){
+                      g_Fails++;
+                      g_IdxTime=0;
+                      char dg[96];
+                      snprintf(dg,sizeof(dg),"brak PlayerController z PS (pc=%d)",g_Idx.pcn);
+                      FAIL(dg);
+                  }
+                  ezlog("PC ok ps=%d psp=%d",off_PCPS,off_PSP);
               }
 
-              if(off_PCPS<0){
-                  off_PCPS=find_ptr(g_PC,0x1000,"PlayerState");
-                  if(off_PCPS<0){
-                      g_PC=0;
-                      pickPC();
-                      if(g_PC) off_PCPS=find_ptr(g_PC,0x1000,"PlayerState");
-                  }
-                  if(off_PCPS<0){ g_Fails++; FAIL("zly PlayerController (brak PS)"); }
-              }
               if(off_PSP<0){ uint64_t ps=anyPS(); if(ps) off_PSP=find_ptr(ps,0x1000,"Pawn"); }
               if(off_PSN<0){ uint64_t ps=anyPS(); if(ps) off_PSN=find_str(ps,0x800); }
 
@@ -1571,7 +1618,7 @@ jobs:
               [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
               UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-              t.text=@"EZFN 12.61.0 fix20";
+              t.text=@"EZFN 12.61.0 fix22";
               t.textColor=UIColor.whiteColor;
               t.font=[UIFont boldSystemFontOfSize:15];
               t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
