@@ -535,14 +535,41 @@ jobs:
                           const char *c=cls_name(o);
                           return c&&strstr(c,"Drone");
           }
+          static int32_t off_ROOT_CACHE=-1;
+          static const int32_t ROOT_SEEDS[]={0x130,0x128,0x138,0x140,0x148,0x150,0x120,0x158,0x160};
+          static void saveRoot(int32_t off){
+                          if(off<=0||off==off_ROOT_CACHE) return;
+                          [[NSUserDefaults standardUserDefaults] setObject:@(off) forKey:@"ez.root"];
+                          [[NSUserDefaults standardUserDefaults] synchronize];
+                          ezlog("root zapisany 0x%X",off);
+          }
+          static void loadRoot(void){
+                          NSNumber *n=[[NSUserDefaults standardUserDefaults] objectForKey:@"ez.root"];
+                          if(n&&n.intValue>0) off_ROOT_CACHE=n.intValue;
+          }
+          static bool rootOk(uint64_t o,int32_t off){
+                          if(off<=0) return false;
+                          uint64_t c=r<uint64_t>(o+off);
+                          if(c<0x10000||(c&7)||!HeapHas(c)) return false;
+                          if(r<uint64_t>(c+0x20)!=o) return false;
+                          const char *cn=cls_name(c);
+                          return cn&&strstr(cn,"Component");
+          }
           static int32_t findRootComp(uint64_t o){
                           if(o<0x10000||(o&7)||!HeapHas(o)) return -1;
+                          if(off_ROOT_CACHE>0&&rootOk(o,off_ROOT_CACHE)) return off_ROOT_CACHE;
+                          for(size_t i=0;i<sizeof(ROOT_SEEDS)/sizeof(ROOT_SEEDS[0]);i++){
+                                          int32_t s=ROOT_SEEDS[i];
+                                          if(s==off_ROOT_CACHE) continue;
+                                          if(rootOk(o,s)){ off_ROOT_CACHE=s; saveRoot(s); return s; }
+                          }
                           for(uint32_t off=0x8;off<0x800;off+=8){
                                           uint64_t c=r<uint64_t>(o+off);
                                           if(c<0x10000||(c&7)||!HeapHas(c)) continue;
                                           if(r<uint64_t>(c+0x20)!=o) continue;
                                           const char *cn=cls_name(c);
                                           if(!cn||!strstr(cn,"Component")) continue;
+                                          off_ROOT_CACHE=(int32_t)off; saveRoot(off_ROOT_CACHE);
                                           return (int32_t)off;
                           }
                           return -1;
@@ -1184,11 +1211,10 @@ jobs:
           }
           static bool addPawn(uint64_t o){
                           if(g_ActorN>=256) return false;
-                          int rk=pawnRank(cls_name(o));
-                          if(rk<0) return false;
+                          if(pawnRank(cls_name(o))<0) return false;
                           if(is_cdo(o)) return false;
                           int32_t ro=findRootComp(o);
-                          if(ro<0) return false;
+                          if(ro>0&&off_ROOT<0) off_ROOT=ro;
                           g_ActorPawns[g_ActorN]=o;
                           g_ActorRoot[g_ActorN]=ro;
                           g_ActorN++;
@@ -1212,9 +1238,10 @@ jobs:
           static void scanPawnsGlobal(void){
                           if(!gChunks) return;
                           g_ActorN=0;
+                          time_t dl=time(NULL)+9;
                           int max=obj_limit();
-                          if(max>400000) max=400000;
                           for(int i=0;i<max&&g_ActorN<256;i++){
+                                          if((i&0x7FF)==0&&time(NULL)>dl) break;
                                           uint64_t o=obj_at(i);
                                           if(o<0x10000||(o&7)) continue;
                                           if(!isPawnObj(o)) continue;
@@ -1249,8 +1276,38 @@ jobs:
                           return false;
           }
           /* ---------- lokalizacja: rozrzut = kryterium, kamera = warunek ---------- */
+          static const int32_t LOC_SEEDS[]={0x620,0x610,0x630,0x600,0x5F0,0x640,0x5E0,0x650};
+          static bool locSeedOk(int32_t o){
+                          if(o<=0||g_ActorN<1) return false;
+                          FVector cam; bool hc=camLocFresh(&cam,nullptr);
+                          int sane=0; bool near=false; FVector first; bool hf=false; float sp=0;
+                          for(int i=0;i<g_ActorN&&i<12;i++){
+                                          int32_t ro=g_ActorRoot[i]; if(ro<0) ro=off_ROOT; if(ro<0) continue;
+                                          uint64_t rt=r<uint64_t>(g_ActorPawns[i]+ro); if(rt<0x10000) continue;
+                                          FVector v=r<FVector>(rt+o);
+                                          if(!locSane(v)) continue;
+                                          sane++;
+                                          if(hc&&(v-cam).len()<900) near=true;
+                                          if(!hf){ first=v; hf=true; }
+                                          else { float d=(v-first).len(); if(d>sp) sp=d; }
+                          }
+                          if(sane<2||sp<120.f) return false;
+                          if(hc&&!near) return false;
+                          return true;
+          }
           static bool discoverLoc(void){
                           if(g_ActorN<1) return false;
+                          for(size_t i=0;i<sizeof(LOC_SEEDS)/sizeof(LOC_SEEDS[0]);i++){
+                                          int32_t s=LOC_SEEDS[i];
+                                          if(s==off_LOC) continue;
+                                          if(!locSeedOk(s)) continue;
+                                          off_LOC=s;
+                                          if(off_ROOT<0)
+                                                          for(int k=0;k<g_ActorN;k++) if(g_ActorRoot[k]>=0){ off_ROOT=g_ActorRoot[k]; break; }
+                                          ezlog("loc z seeda %d",s);
+                                          g_LocN=g_ActorN;
+                                          return true;
+                          }
                           FVector cam; bool haveCam=camLocFresh(&cam,nullptr);
                           const uint32_t LO=0x40, HI=0x700;
                           int bestO=-1; float bestScore=-1; int32_t bestRoot=-1;
@@ -1258,7 +1315,7 @@ jobs:
                                           int sane=0,near=0; FVector first; bool hf=false; float sp=0;
                                           int32_t aroot=-1; float nearD=1e9f;
                                           for(int i=0;i<g_ActorN&&i<48;i++){
-                                                          int32_t ro=g_ActorRoot[i]; if(ro<0) continue;
+                                                          int32_t ro=g_ActorRoot[i]; if(ro<0) ro=off_ROOT; if(ro<0) continue;
                                                           uint64_t rt=r<uint64_t>(g_ActorPawns[i]+ro); if(rt<0x10000) continue;
                                                           FVector v=r<FVector>(rt+o);
                                                           if(!locSane(v)) continue;
@@ -1280,7 +1337,7 @@ jobs:
                                           for(uint32_t o=LO;o<HI;o+=4){
                                                           int c=0; FVector first; bool hf=false; float sp=0;
                                                           for(int i=0;i<g_ActorN&&i<8;i++){
-                                                                          int32_t ro=g_ActorRoot[i]; if(ro<0) continue;
+                                                                          int32_t ro=g_ActorRoot[i]; if(ro<0) ro=off_ROOT; if(ro<0) continue;
                                                                           uint64_t rt=r<uint64_t>(g_ActorPawns[i]+ro); if(rt<0x10000) continue;
                                                                           FVector v=r<FVector>(rt+o);
                                                                           if(!locSane(v)) continue;
@@ -1297,7 +1354,7 @@ jobs:
                                           ezlog("loc=%d score=%.0f",bestO,bestScore);
                           }
                           off_LOC=bestO;
-                          if(bestRoot>=0) off_ROOT=bestRoot;
+                          if(bestRoot>0) off_ROOT=bestRoot;
                           if(off_ROOT<0){
                                           for(int i=0;i<g_ActorN;i++) if(g_ActorRoot[i]>=0){ off_ROOT=g_ActorRoot[i]; break; }
                           }
@@ -1478,7 +1535,8 @@ jobs:
                                           resetOffsets();
                                           ezlog("--- FORCE reset");
                           }
-                          ezlog("--- start f%d num=%d stride=0x%X",g_Fails,gNum,gStride);
+                          if(off_ROOT_CACHE<0) loadRoot();
+                          ezlog("--- start f%d num=%d stride=0x%X rootCache=%d",g_Fails,gNum,gStride,off_ROOT_CACHE);
                           strcpy(g_Status,"pamiec");
                           if(!mem_init()){ g_Fails++; FAIL("brak dostepu do pamieci"); }
                           if(!sdk_init()){ g_Fails++; g_Resolving=false; return; }
@@ -1497,7 +1555,7 @@ jobs:
                           if(g_ActorN<8) scanPawnsGlobal();
                           else refreshActorsFast();
                           if(!listHasReal()) scanPawnsGlobal();
-                          ezlog("aktorow-pawn=%d level=%p act=%d",g_ActorN,(void*)g_Level,off_LACT);
+                          ezlog("aktorow-pawn=%d level=%p act=%d rootCache=%d",g_ActorN,(void*)g_Level,off_LACT,off_ROOT_CACHE);
                           for(int i=0;i<g_ActorN&&i<5;i++){
                                           const char *cn=cls_name(g_ActorPawns[i]);
                                           ezlog("  pawn[%d] %p cls=%s root=%d",i,(void*)g_ActorPawns[i],cn?cn:"?",g_ActorRoot[i]);
@@ -1584,7 +1642,7 @@ jobs:
                           g_LastErr[0]=0;
                           g_Dry=0;
                           g_ListTime=time(NULL);
-                          if(g_ActorN==0) strcpy(g_Status,"OK - brak listy");
+                          if(g_ActorN==0) strcpy(g_Status,"OK - pusty swiat (lobby)");
                           else if(!listHasReal()) strcpy(g_Status,"OK - zla lista");
                           else if(off_LOC<0) strcpy(g_Status,"OK - brak lokalizacji");
                           else if(off_CAM<0) strcpy(g_Status,"OK - bez kamery");
@@ -1600,13 +1658,27 @@ jobs:
                           if((self=[super initWithFrame:f])){
                                           self.backgroundColor=UIColor.clearColor;
                                           self.userInteractionEnabled=NO;
+                                          self.opaque=NO;
                           }
                           return self;
           }
           - (void)drawRect:(CGRect)rc{
                           CGContextRef c=UIGraphicsGetCurrentContext();
-                          float cx=g_Bounds.size.width*0.5f, cy=g_Bounds.size.height*0.5f;
-                          CGContextSetStrokeColorWithColor(c,[UIColor colorWithWhite:1 alpha:0.75f].CGColor);
+                          CGRect b=self.bounds;
+                          if(b.size.width<2||b.size.height<2) b=g_Bounds;
+                          if(b.size.width<2||b.size.height<2) b=UIScreen.mainScreen.bounds;
+                          if(b.size.width<2||b.size.height<2) return;
+                          float cx=b.size.width*0.5f, cy=b.size.height*0.5f;
+                          if(g_Cfg.aim){
+                                          float camf=g_FOV>20?g_FOV:80;
+                                          float px=(b.size.height*0.5f)*(tanf(g_Cfg.fov*(float)M_PI/360.f)/tanf(camf*(float)M_PI/360.f));
+                                          if(px>4&&px<b.size.height*1.5f){
+                                                          CGContextSetStrokeColorWithColor(c,[UIColor colorWithWhite:1 alpha:0.22f].CGColor);
+                                                          CGContextSetLineWidth(c,1.0f);
+                                                          CGContextStrokeEllipseInRect(c,CGRectMake(cx-px,cy-px,px*2,px*2));
+                                          }
+                          }
+                          CGContextSetStrokeColorWithColor(c,[UIColor colorWithWhite:1 alpha:0.8f].CGColor);
                           CGContextSetLineWidth(c,1.0f);
                           CGContextStrokeEllipseInRect(c,CGRectMake(cx-7,cy-7,14,14));
                           CGContextMoveToPoint(c,cx-3,cy); CGContextAddLineToPoint(c,cx+3,cy);
@@ -1618,7 +1690,7 @@ jobs:
                                           if(g_Cfg.line){
                                                           CGContextSetStrokeColorWithColor(c,[co colorWithAlphaComponent:0.45f].CGColor);
                                                           CGContextSetLineWidth(c,1.0f);
-                                                          CGContextMoveToPoint(c,cx,g_Bounds.size.height);
+                                                          CGContextMoveToPoint(c,cx,b.size.height);
                                                           CGContextAddLineToPoint(c,(e->x1+e->x2)*0.5f,e->y2);
                                                           CGContextStrokePath(c);
                                           }
@@ -1813,7 +1885,6 @@ jobs:
                                           }
                           }
                           g_Target=best;
-                          if(g_Esp) [g_Esp setNeedsDisplay];
                           if(g_EntN==0&&++g_Dry>120&&!g_Resolving){
                                           g_Dry=0;
                                           g_CamMgr=0; off_CAM=-1; off_CAMM=-1;
@@ -1938,6 +2009,7 @@ jobs:
                           if(!kw) return;
                           if(g_Root.superview!=kw){ [g_Root removeFromSuperview]; [kw addSubview:g_Root]; }
                           else [kw bringSubviewToFront:g_Root];
+                          if(g_Esp&&g_Esp.superview!=g_Root) [g_Root insertSubview:g_Esp atIndex:0];
                           CGRect b=kw.bounds;
                           if(!CGRectEqualToRect(g_Bounds,b)){
                                           g_Bounds=b;
@@ -1998,7 +2070,7 @@ jobs:
                           [g_Panel addSubview:hd];
                           [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
                           UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                          t.text=@"EZFN 12.61.0 fix46";
+                          t.text=@"EZFN 12.61.0 fix47";
                           t.textColor=UIColor.whiteColor;
                           t.font=[UIFont boldSystemFontOfSize:15];
                           t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
@@ -2098,7 +2170,6 @@ jobs:
                                                                                           if(g_Resolving) return;
                                                                                           g_Resolving=true; buildIndex(); g_Resolving=false;
                                                                           });
-                                                          }
                                           }
                           }];
                           g_Link=[CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
@@ -2235,6 +2306,7 @@ jobs:
                           if(g.state==UIGestureRecognizerStateEnded){ ClampView(g_Panel); layoutScroll(); SavePos(@"ez.panel",g_Panel); }
           }
           + (void)tick {
+                          if(g_Esp) [g_Esp setNeedsDisplay];
                           if(g_Ready) Tick();
                           g_St.text=[NSString stringWithUTF8String:g_Status];
                           g_St.textColor=g_Ready?UIColor.systemGreenColor:UIColor.systemYellowColor;
@@ -2258,7 +2330,7 @@ jobs:
       - name: build
         run: |
           SDK="$PWD/sdks/iPhoneOS14.5.sdk"
-          grep -c "camFallback" EzMenu.mm
+          grep -c "locSeedOk" EzMenu.mm
           clang++ -target arm64-apple-ios14.0 \
                           -isysroot "$SDK" \
                           -F"$SDK/System/Library/Frameworks" \
