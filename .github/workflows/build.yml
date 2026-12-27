@@ -602,7 +602,7 @@ jobs:
           static void scanObjs(F fn,int maxObj,time_t dl){
                           if(!gChunks) return;
                           int n=maxObj<obj_limit()?maxObj:obj_limit();
-                          const int PER=2048;
+                          const int PER=512;
                           uint8_t *buf=(uint8_t*)malloc((size_t)PER*gStride);
                           if(!buf) return;
                           for(int i=0;i<n;){
@@ -611,15 +611,33 @@ jobs:
                                           uint64_t chp=r<uint64_t>((uint64_t)gChunks+(uint64_t)ci*8);
                                           if(chp<0x10000){i=(ci+1)<<16;continue;}
                                           int32_t cnt=0x10000-off; if(cnt>PER) cnt=PER;
-                                          if(!mem_read(chp+(uint64_t)off*gStride,buf,(size_t)cnt*gStride)){i+=cnt;continue;}
-                                          for(int32_t k=0;k<cnt;k++){
-                                                          uint64_t o=*(uint64_t*)(buf+(size_t)k*gStride);
-                                                          if(o<0x10000||(o&7)) continue;
-                                                          fn(o);
+                                          if(mem_read(chp+(uint64_t)off*gStride,buf,(size_t)cnt*gStride)){
+                                                          for(int32_t k=0;k<cnt;k++){
+                                                                          uint64_t o=*(uint64_t*)(buf+(size_t)k*gStride);
+                                                                          if(o<0x10000||(o&7)) continue;
+                                                                          fn(o);
+                                                          }
+                                          } else {
+                                                          for(int32_t k=0;k<cnt;k++){
+                                                                          uint64_t o=r<uint64_t>(chp+(uint64_t)(off+k)*gStride);
+                                                                          if(o<0x10000||(o&7)) continue;
+                                                                          fn(o);
+                                                          }
                                           }
                                           i+=cnt;
                           }
                           free(buf);
+          }
+          static void scanObjsDirect(uint64_t *out,int maxObj,int *cnt,time_t dl){
+                          *cnt=0;
+                          if(!gChunks||!out) return;
+                          int n=maxObj<obj_limit()?maxObj:obj_limit();
+                          for(int i=0;i<n&&*cnt<256;i++){
+                                          if((i&0x1FF)==0&&time(NULL)>dl) break;
+                                          uint64_t o=obj_at(i);
+                                          if(o<0x10000||(o&7)) continue;
+                                          out[(*cnt)++]=o;
+                          }
           }
           static bool ObjectsFromSym(void){
                           for(int t=0;t<4;t++){
@@ -1034,6 +1052,18 @@ jobs:
                           }
                           return false;
           }
+          static bool pawnFromPC(void){
+                          if(!g_PC) return false;
+                          int32_t a=off_PCP>=0?off_PCP:find_ptr(g_PC,0x2000,"Pawn");
+                          if(a<0) return false;
+                          uint64_t p=r<uint64_t>(g_PC+a);
+                          if(p<0x10000||(p&7)||!HeapHas(p)) return false;
+                          if(!cls_has(p,"Pawn")) return false;
+                          if(is_cdo(p)) return false;
+                          g_Pawn=p; off_PCP=a; g_PawnTime=time(NULL);
+                          ezlog("pawn z PC off=%d",a);
+                          return true;
+          }
           static uint64_t nearestRealToCam(float minD,float maxD,float *outd){
                           FVector cam;
                           if(!camLocFresh(&cam,nullptr)) return 0;
@@ -1242,6 +1272,31 @@ jobs:
                           g_ActorN++;
                           return true;
           }
+          static void ensureSelf(void){
+                          if(!g_Pawn) return;
+                          for(int i=0;i<g_ActorN;i++) if(g_ActorPawns[i]==g_Pawn) return;
+                          if(g_ActorN>=256) return;
+                          int32_t ro=off_ROOT>0?off_ROOT:findRootComp(g_Pawn);
+                          if(ro>0&&off_ROOT<0) off_ROOT=ro;
+                          g_ActorPawns[g_ActorN]=g_Pawn;
+                          g_ActorRoot[g_ActorN]=ro;
+                          g_ActorN++;
+          }
+          static void pawnsFromLevel(void){
+                          if(!g_Level||off_LACT<=0) return;
+                          uint64_t d=r<uint64_t>(g_Level+off_LACT);
+                          int32_t num=r<int32_t>(g_Level+off_LACT+8),mx=r<int32_t>(g_Level+off_LACT+0xC);
+                          if(d<0x10000||(d&7)||num<1||mx<1||!HeapHas(d)) return;
+                          if(num>4096) num=4096;
+                          int added=0;
+                          for(int i=0;i<num;i++){
+                                          uint64_t o=r<uint64_t>(d+(uint64_t)i*8);
+                                          if(o<0x10000||(o&7)||!HeapHas(o)) continue;
+                                          if(pawnRank(cls_name(o))<0) continue;
+                                          if(addPawn(o)) added++;
+                          }
+                          if(added) ezlog("pawns z level %d",added);
+          }
           static void scanPawnsGlobal(void){
                           if(!gChunks) return;
                           g_ActorN=0;
@@ -1252,6 +1307,16 @@ jobs:
                                           addPawn(o);
                           },6000000,time(NULL)+25);
                           ezlog("skan pawnow n=%d obj=%d",g_ActorN,gNum);
+                          if(g_ActorN==0){
+                                          uint64_t tmp[256]; int c=0;
+                                          scanObjsDirect(tmp,6000000,&c,time(NULL)+20);
+                                          for(int i=0;i<c&&g_ActorN<256;i++){
+                                                          uint64_t o=tmp[i];
+                                                          if(!isPawnObj(o)) continue;
+                                                          addPawn(o);
+                                          }
+                                          ezlog("skan direct n=%d",g_ActorN);
+                          }
                           sortByRank();
           }
           static void refreshActorsFast(void){
@@ -1628,15 +1693,23 @@ jobs:
                           g_Pawn=pickLocalPawnSafe();
                           if(!g_Pawn){float ld=0;g_Pawn=nearestRealToCam(20.f,1500.f,&ld);}
                           if(g_Pawn) g_PawnTime=time(NULL);
-                          if(off_ROOT<0&&g_Pawn){int32_t ro=findRootComp(g_Pawn);if(ro>0) off_ROOT=ro;}
                           strcpy(g_Status,"gracz");
                           if(g_Pawn&&!g_PC) findPCFromPawn();
                           if(!g_PC||!PCOk(g_PC)){
                                           g_PC=0; g_PClp=false; off_PCPS=-1; off_PCP=-1; off_LPC=-1;
                                           if(!findLocalPC()) ezlog("brak PC");
                           }
+                          if(!g_Pawn&&g_PC) pawnFromPC();
+                          if(g_Pawn) ensureSelf();
+                          if(off_ROOT<0&&g_Pawn){int32_t ro=findRootComp(g_Pawn);if(ro>0) off_ROOT=ro;}
                           strcpy(g_Status,"kamera");
                           resolveCam();
+                          strcpy(g_Status,"swiat");
+                          pickGS();
+                          ensureWorld();
+                          findLevel();
+                          pawnsFromLevel();
+                          if(off_LACT<0&&g_Level) off_LACT=find_actor_arr(g_Level);
                           strcpy(g_Status,"lokalizacja");
                           if(off_LOC<0){ if(!discoverLoc()) ezlog("loc FAIL"); }
                           else if(g_ActorN>=2&&sanePawns()*2<g_ActorN){
@@ -1651,9 +1724,6 @@ jobs:
                                                           off_LOC=-1; g_LocN=0;
                                           }
                           }
-                          pickGS();
-                          ensureWorld();
-                          findLevel();
                           if(g_World&&off_WGS<0) off_WGS=find_ptr(g_World,0x1000,"GameState");
                           if(g_GS&&off_GSPS<0) off_GSPS=find_ptr(g_GS,0x1000,"PlayerState");
                           guessPSPawnOff();
@@ -2134,7 +2204,7 @@ jobs:
                           [g_Panel addSubview:hd];
                           [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
                           UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                          t.text=@"EZFN 12.61.0 fix60";
+                          t.text=@"EZFN 12.61.0 fix61";
                           t.textColor=UIColor.whiteColor;
                           t.font=[UIFont boldSystemFontOfSize:15];
                           t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
