@@ -1254,57 +1254,37 @@ jobs:
                           return false;
           }
 
+          /* ---------- lokalizacja: rozrzut = kryterium, kamera = warunek ---------- */
           static bool discoverLoc(void){
                           if(g_ActorN<1) return false;
                           FVector cam; bool haveCam=camVec(&cam,nullptr,nullptr);
-                          const uint32_t LO=0x40, HI=0x600;
-                          static int hits[400]; static float sumd[400];
-                          int nC=(int)((HI-LO)/4); if(nC>400) nC=400;
-                          memset(hits,0,sizeof(int)*(size_t)nC);
-                          memset(sumd,0,sizeof(float)*(size_t)nC);
-                          int32_t anchorRoot=-1; float anchorD=1e9f;
+                          const uint32_t LO=0x40, HI=0x700;
+                          int bestO=-1; float bestScore=-1; int32_t bestRoot=-1;
 
-                          if(haveCam){
-                                          for(int i=0;i<g_ActorN;i++){
-                                                          int32_t ro=g_ActorRoot[i]; if(ro<0) continue;
-                                                          uint64_t rt=r<uint64_t>(g_ActorPawns[i]+ro); if(rt<0x10000) continue;
-                                                          for(uint32_t o=LO;o<HI;o+=4){
-                                                                          FVector v=r<FVector>(rt+o);
-                                                                          if(!locSane(v)) continue;
-                                                                          float d=(v-cam).len();
-                                                                          if(d<10||d>450) continue;
-                                                                          int k=(int)((o-LO)/4);
-                                                                          hits[k]++; sumd[k]+=d;
-                                                                          if(d<anchorD){ anchorD=d; anchorRoot=ro; }
-                                                          }
-                                          }
-                          }
-
-                          int best=-1,bestHits=0; float bestAvg=1e9f;
-                          for(int k=0;k<nC;k++){
-                                          if(!hits[k]) continue;
-                                          float avg=sumd[k]/(float)hits[k];
-                                          if(hits[k]>bestHits||(hits[k]==bestHits&&avg<bestAvg)){ bestHits=hits[k]; bestAvg=avg; best=k; }
-                          }
-
-                          int32_t chosen=-1;
-                          if(best>=0){
-                                          uint32_t o=LO+(uint32_t)best*4;
-                                          int sane=0; FVector first; bool hf=false; float sp=0;
-                                          for(int i=0;i<g_ActorN&&i<40;i++){
+                          for(uint32_t o=LO;o<HI;o+=4){
+                                          int sane=0,near=0; FVector first; bool hf=false; float sp=0;
+                                          int32_t aroot=-1; float nearD=1e9f;
+                                          for(int i=0;i<g_ActorN&&i<48;i++){
                                                           int32_t ro=g_ActorRoot[i]; if(ro<0) continue;
                                                           uint64_t rt=r<uint64_t>(g_ActorPawns[i]+ro); if(rt<0x10000) continue;
                                                           FVector v=r<FVector>(rt+o);
                                                           if(!locSane(v)) continue;
-                                                          if(!hf){ first=v; hf=true; }
-                                                          else { float d=(v-first).len(); if(d>sp) sp=d; }
                                                           sane++;
+                                                          if(haveCam){
+                                                                          float d=(v-cam).len();
+                                                                          if(d<450){ near++; if(d<nearD){ nearD=d; aroot=ro; } }
+                                                          }
+                                                          if(!hf){ first=v; hf=true; }
+                                                          else { float d2=(v-first).len(); if(d2>sp) sp=d2; }
                                           }
-                                          if(g_ActorN==1||(sane>=2&&sp>=30.0f)) chosen=(int32_t)o;
+                                          if(sane<2||sp<150.0f) continue;
+                                          if(haveCam&&near<1) continue;
+                                          float score=sp+(near>0?2000.f:0.f)+(near==1?800.f:0.f)-nearD*0.1f;
+                                          if(score>bestScore){ bestScore=score; bestO=(int32_t)o; bestRoot=aroot; }
                           }
 
-                          if(chosen<0){
-                                          int bestO=-1,bestC=0; float bestSp=0;
+                          if(bestO<0){
+                                          int bestC=0; float bestSp=0;
                                           for(uint32_t o=LO;o<HI;o+=4){
                                                           int c=0; FVector first; bool hf=false; float sp=0;
                                                           for(int i=0;i<g_ActorN&&i<8;i++){
@@ -1316,18 +1296,17 @@ jobs:
                                                                           else { float d=(v-first).len(); if(d>sp) sp=d; }
                                                                           c++;
                                                           }
-                                                          if(c<2||sp<40.0f) continue;
-                                                          if(c>bestC||(c==bestC&&sp>bestSp)){ bestC=c; bestO=(int32_t)o; bestSp=sp; }
+                                                          if(c<2||sp<300.0f) continue;
+                                                          if(c>bestC||(c==bestC&&sp>bestSp)){ bestC=c; bestSp=sp; bestO=(int32_t)o; }
                                           }
                                           if(bestO<0) return false;
-                                          chosen=bestO;
-                                          ezlog("loc rozrzut=%d (%d ok, sp=%.0f)",bestO,bestC,bestSp);
+                                          ezlog("loc tylko rozrzut=%d",bestO);
                           } else {
-                                          ezlog("loc przy kamerze=%d (%.0f cm)",chosen,anchorD);
+                                          ezlog("loc=%d score=%.0f",bestO,bestScore);
                           }
 
-                          off_LOC=chosen;
-                          if(anchorRoot>=0) off_ROOT=anchorRoot;
+                          off_LOC=bestO;
+                          if(bestRoot>=0) off_ROOT=bestRoot;
                           if(off_ROOT<0){
                                           for(int i=0;i<g_ActorN;i++) if(g_ActorRoot[i]>=0){ off_ROOT=g_ActorRoot[i]; break; }
                           }
@@ -1724,29 +1703,38 @@ jobs:
                           return true;
           }
 
-          static void fixRotation(void){
-                          if(off_LOC<0) return;
-                          uint64_t ref=g_Pawn;
-                          FVector pl;
-                          if(ref) pl=PLocP(ref);
-                          if(!ref||!locSane(pl)||(pl-g_CL).len()<100){
-                                          float d=0;
-                                          uint64_t t=nearestRealToCam(150.f,4000.f,&d);
-                                          if(!t) return;
-                                          ref=t; pl=PLocP(ref);
-                                          if(!locSane(pl)) return;
-                          }
-                          FVector d=pl-g_CL;
-                          float L=d.len();
-                          if(L<1) return;
+          static int frontCount(void){
                           float pr=g_CR.pitch*(float)M_PI/180, yr=g_CR.yaw*(float)M_PI/180;
                           FVector fw(cosf(pr)*cosf(yr),cosf(pr)*sinf(yr),sinf(pr));
-                          float z=d.x*fw.x+d.y*fw.y+d.z*fw.z;
-                          if(z>1) return;
-                          g_CR.pitch=asinf(d.z/L)*180/(float)M_PI;
-                          g_CR.yaw=atan2f(d.y,d.x)*180/(float)M_PI;
+                          int c=0;
+                          for(int i=0;i<g_ActorN;i++){
+                                          FVector l=PLocP(g_ActorPawns[i]);
+                                          if(!locSane(l)) continue;
+                                          FVector d=l-g_CL;
+                                          if(d.x*fw.x+d.y*fw.y+d.z*fw.z>40) c++;
+                          }
+                          return c;
+          }
+
+          static void fixRotation(void){
+                          if(off_LOC<0) return;
+                          int prj=frontCount();
+                          if(prj>0) return;
+                          float d=0;
+                          uint64_t t=nearestRealToCam(150.f,6000.f,&d);
+                          if(!t){
+                                          t=nearestRealToCam(20.f,6000.f,&d);
+                                          if(!t) return;
+                          }
+                          FVector pl=PLocP(t);
+                          if(!locSane(pl)) return;
+                          FVector v=pl-g_CL;
+                          float L=v.len();
+                          if(L<1) return;
+                          g_CR.pitch=asinf(v.z/L)*180/(float)M_PI;
+                          g_CR.yaw=atan2f(v.y,v.x)*180/(float)M_PI;
                           g_CR.roll=0;
-                          if(time(NULL)-g_RotLog>3){ g_RotLog=time(NULL); ezlog("rotacja naprawiona"); }
+                          if(time(NULL)-g_RotLog>3){ g_RotLog=time(NULL); ezlog("rotacja awaryjna prj=%d",frontCount()); }
           }
 
           static bool W2S(const FVector &p,float *sx,float *sy){
@@ -1817,6 +1805,7 @@ jobs:
                           float bd=1e9f;
                           float H=g_Bounds.size.height>1?g_Bounds.size.height:UIScreen.mainScreen.bounds.size.height;
                           float W=g_Bounds.size.width>1?g_Bounds.size.width:UIScreen.mainScreen.bounds.size.width;
+                          int prj=0;
 
                           for(int i=0;i<n;i++){
                                           uint64_t pw=ls[i];
@@ -1828,6 +1817,7 @@ jobs:
                                           if(g_Cfg.esp&&g_EntN<96){
                                                           float sx,sy,bx,by;
                                                           if(W2S(bs+FVector(0,0,90),&sx,&sy)&&W2S(bs-FVector(0,0,90),&bx,&by)){
+                                                                          prj++;
                                                                           float y1=sy,y2=by;
                                                                           if(y2<y1){ float t=y1; y1=y2; y2=t; }
                                                                           float hg=y2-y1;
@@ -1878,13 +1868,13 @@ jobs:
                                           g_Dry=0;
                                           g_CamMgr=0; off_CAM=-1; off_CAMM=-1;
                                           off_LOC=-1; off_ROOT=-1; g_LocN=0;
-                                          ezlog("ESP puste - auto-heal");
+                                          ezlog("ESP puste - auto-heal prj=%d",prj);
                                           dispatch_async(dispatch_get_global_queue(0,0),^{ resolve(); });
                           } else if(g_EntN>0) g_Dry=0;
 
                           float cd=-1;
                           if(g_Pawn){ FVector pl=PLocP(g_Pawn); if(locSane(pl)) cd=(pl-g_CL).len(); }
-                          snprintf(g_Info,sizeof(g_Info),"p=%d ent=%d cam=%.0f rot=%d",g_ActorN,g_EntN,cd,off_ROT);
+                          snprintf(g_Info,sizeof(g_Info),"p=%d ent=%d prj=%d cam=%.0f rot=%d",g_ActorN,g_EntN,prj,cd,off_ROT);
 
                           if(g_Cfg.aim&&best&&off_ROT>=0&&g_PC&&g_Panel.hidden){
                                           FVector ap=AimPt(best);
@@ -2074,7 +2064,7 @@ jobs:
                           [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
                           UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                          t.text=@"EZFN 12.61.0 fix43";
+                          t.text=@"EZFN 12.61.0 fix44";
                           t.textColor=UIColor.whiteColor;
                           t.font=[UIFont boldSystemFontOfSize:15];
                           t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
@@ -2187,7 +2177,6 @@ jobs:
                                                                                           if(g_Resolving) return;
                                                                                           g_Resolving=true; buildIndex(); g_Resolving=false;
                                                                           });
-                                                          }
                                           }
                           }];
 
@@ -2362,7 +2351,7 @@ jobs:
       - name: build
         run: |
           SDK="$PWD/sdks/iPhoneOS14.5.sdk"
-          grep -c "nearestRealToCam" EzMenu.mm
+          grep -c "frontCount" EzMenu.mm
           clang++ -target arm64-apple-ios14.0 \
                           -isysroot "$SDK" \
                           -F"$SDK/System/Library/Frameworks" \
