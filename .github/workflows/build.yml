@@ -805,29 +805,7 @@ jobs:
               }
               return -1;
           }
-          static bool povAt(uint64_t o, int32_t *out) {
-          if (!o || o < 0x10000) return false;
-          uint8_t buf[0x2800];
-          if (!mem_read(o, buf, sizeof(buf))) return false;
-          for (int32_t off = 0x200; off < 0x2600; off += 4) {
-          float x = *(float*)(buf + off); 
-          float y = *(float*)(buf + off + 4);
-          float z = *(float*)(buf + off + 8);
-          float p = *(float*)(buf + off + 12);
-          float yw = *(float*)(buf + off + 16);
-          float rl = *(float*)(buf + off + 20);
-          float fov = *(float*)(buf + off + 24);
-          bool validFov = (fov >= 40.0f && fov <= 140.0f);
-          bool validRot = (p >= -90.0f && p <= 90.0f && yw >= -360.0f && yw <= 360.0f && rl >= -180.0f && rl <= 180.0f);
-          bool validLoc = ((x < -1.0f || x > 1.0f || y < -1.0f || y > 1.0f || z < -1.0f || z > 1.0f) &&
-                         x > -1e7f && x < 1e7f && y > -1e7f && y < 1e7f && z > -1e7f && z < 1e7f);
-          if (validFov && validRot && validLoc) {
-            if (out) *out = off;
-            return true;
-            }
-            }
-            return false;
-           }
+          static bool povAt(uint64_t mg, int32_t *po);
 
           static int32_t off_LPC=-1, off_GILP=-1, off_WGI=-1, off_WGS=-1, off_GSPS=-1, off_PSP=-1, off_PSN=-1, off_PCP=-1, off_PCPS=-1, off_CAMM=-1, off_CAM=-1, off_ROT=-1, off_ROOT=-1, off_LOC=-1;
           static uint64_t g_World=0, g_GS=0, g_PC=0, g_Pawn=0, g_Target=0;
