@@ -1275,7 +1275,30 @@ jobs:
                           }
                           return false;
           }
-          /* ---------- lokalizacja: rozrzut = kryterium, kamera = warunek ---------- */
+          static int sanePawns(void);
+          static void saveLoc(int32_t loc,int32_t root){
+                          NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+                          if(loc>0) [d setObject:@(loc) forKey:@"ez.loc"];
+                          if(root>0) [d setObject:@(root) forKey:@"ez.root"];
+                          [d synchronize];
+          }
+          static bool loadLocCache(void){
+                          if(!g_ActorN) return false;
+                          NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+                          NSNumber *ln=[d objectForKey:@"ez.loc"];
+                          NSNumber *rn=[d objectForKey:@"ez.root"];
+                          if(!ln) return false;
+                          int32_t l=ln.intValue;
+                          int32_t rt=rn?rn.intValue:off_ROOT_CACHE;
+                          if(l<=0||rt<=0) return false;
+                          int32_t po=off_LOC, pr=off_ROOT;
+                          off_LOC=l; off_ROOT=rt;
+                          int sane=sanePawns();
+                          if(sane>=2){ ezlog("loc z cache %d root %d sane %d",l,rt,sane); return true; }
+                          off_LOC=po; off_ROOT=pr;
+                          return false;
+          }
+          /* ---------- lokalizacja: rozszerzenie = kryterium, kamera = warunek ---------- */
           static const int32_t LOC_SEEDS[]={0x620,0x610,0x630,0x600,0x5F0,0x640,0x5E0,0x650};
           static bool locSeedOk(int32_t o){
                           if(o<=0||g_ActorN<1) return false;
@@ -1297,6 +1320,7 @@ jobs:
           }
           static bool discoverLoc(void){
                           if(g_ActorN<1) return false;
+                          if(loadLocCache()){ g_LocN=g_ActorN; return true; }
                           for(size_t i=0;i<sizeof(LOC_SEEDS)/sizeof(LOC_SEEDS[0]);i++){
                                           int32_t s=LOC_SEEDS[i];
                                           if(s==off_LOC) continue;
@@ -1304,6 +1328,7 @@ jobs:
                                           off_LOC=s;
                                           if(off_ROOT<0)
                                                           for(int k=0;k<g_ActorN;k++) if(g_ActorRoot[k]>=0){ off_ROOT=g_ActorRoot[k]; break; }
+                                          saveLoc(off_LOC,off_ROOT);
                                           ezlog("loc z seeda %d",s);
                                           g_LocN=g_ActorN;
                                           return true;
@@ -1358,6 +1383,7 @@ jobs:
                           if(off_ROOT<0){
                                           for(int i=0;i<g_ActorN;i++) if(g_ActorRoot[i]>=0){ off_ROOT=g_ActorRoot[i]; break; }
                           }
+                          saveLoc(off_LOC,off_ROOT);
                           g_LocN=g_ActorN;
                           return true;
           }
@@ -1526,6 +1552,20 @@ jobs:
                           camMgrFresh();
           }
           #define FAIL(m) do { strcpy(g_Status,m); snprintf(g_LastErr,sizeof(g_LastErr),"%s",m); ezlog("fail %s",m); g_Resolving=false; return; } while(0)
+          static void dumpDiag(void){
+                          int shown=0;
+                          int max=obj_limit();
+                          for(int i=0;i<max&&shown<24;i++){
+                                          uint64_t o=obj_at(i);
+                                          if(o<0x10000||(o&7)) continue;
+                                          const char *c=cls_name(o);
+                                          if(!c) continue;
+                                          if(!strstr(c,"Pawn")&&!strstr(c,"Fort")&&!strstr(c,"Player")) continue;
+                                          ezlog("  diag[%d] %p %s",i,(void*)o,c);
+                                          shown++;
+                          }
+                          ezlog("diag: pawnów brak, przejrzano do %d, rootCache=%d",max,off_ROOT_CACHE);
+          }
           static void resolve(void){
                           if(g_Resolving) return;
                           g_Resolving=true;
@@ -1560,6 +1600,7 @@ jobs:
                                           const char *cn=cls_name(g_ActorPawns[i]);
                                           ezlog("  pawn[%d] %p cls=%s root=%d",i,(void*)g_ActorPawns[i],cn?cn:"?",g_ActorRoot[i]);
                           }
+                          if(g_ActorN==0) dumpDiag();
                           strcpy(g_Status,"kamera");
                           resolveCam();
                           if(!camLoc()) ezlog("brak kamery");
@@ -1634,6 +1675,7 @@ jobs:
                                                           }
                                           }
                           }
+                          if(off_LOC>0&&off_ROOT>0) saveLoc(off_LOC,off_ROOT);
                           ezlog("off LPC=%d pcp=%d pcps=%d cam=%d rot=%d gsarr=%d psp=%d psn=%d root=%d loc=%d lvl=%d act=%d pspawn=%d pawns=%d",
                                           off_LPC,off_PCP,off_PCPS,off_CAM,off_ROT,off_GSPS,off_PSP,off_PSN,off_ROOT,off_LOC,off_WLVL,off_LACT,off_PSPAWN,g_ActorN);
                           g_Ready=true;
@@ -2070,7 +2112,7 @@ jobs:
                           [g_Panel addSubview:hd];
                           [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
                           UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                          t.text=@"EZFN 12.61.0 fix47";
+                          t.text=@"EZFN 12.61.0 fix48";
                           t.textColor=UIColor.whiteColor;
                           t.font=[UIFont boldSystemFontOfSize:15];
                           t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
@@ -2170,6 +2212,7 @@ jobs:
                                                                                           if(g_Resolving) return;
                                                                                           g_Resolving=true; buildIndex(); g_Resolving=false;
                                                                           });
+                                                          }
                                           }
                           }];
                           g_Link=[CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
