@@ -497,15 +497,22 @@ jobs:
                           for(int i=0;i<g_ActorN;i++) if(g_ActorPawns[i]==p) return g_ActorRoot[i];
                           return off_ROOT;
           }
+          static bool locSane(const FVector &l){
+                          return l.ok()&&fabsf(l.x)<300000&&fabsf(l.y)<300000&&l.z>-20000&&l.z<60000;
+          }
           static FVector PLocP(uint64_t p){
                           if(!p||off_LOC<0) return FVector(1e9f,1e9f,1e9f);
                           int32_t ro=rootOf(p);
-                          if(ro<0) return FVector(1e9f,1e9f,1e9f);
-                          uint64_t rt=r<uint64_t>(p+ro);
-                          return rt<0x10000?FVector(1e9f,1e9f,1e9f):r<FVector>(rt+off_LOC);
-          }
-          static bool locSane(const FVector &l){
-                          return l.ok()&&fabsf(l.x)<300000&&fabsf(l.y)<300000&&l.z>-20000&&l.z<60000;
+                          if(ro>=0){
+                                          uint64_t rt=r<uint64_t>(p+ro);
+                                          if(rt>0x10000&&!(rt&7)&&HeapHas(rt)){
+                                                          FVector v=r<FVector>(rt+off_LOC);
+                                                          if(locSane(v)) return v;
+                                          }
+                          }
+                          FVector v2=r<FVector>(p+off_LOC);
+                          if(locSane(v2)) return v2;
+                          return FVector(1e9f,1e9f,1e9f);
           }
           static const int32_t ROOT_SEEDS[]={0x130,0x128,0x138,0x140,0x148,0x150,0x120,0x158,0x160,0x168,0x170,0x178,0x180,0x188,0x190,0x1A8,0x1B0,0x1B8,0x1C0};
           static void saveRoot(int32_t off){
@@ -889,6 +896,29 @@ jobs:
                           }
                           return 0;
           }
+          static uint64_t lvlFromOuter(uint64_t a){
+                          uint64_t o=a;
+                          for(int i=0;i<4;i++){
+                                          o=r<uint64_t>(o+0x20);
+                                          if(o<0x10000||(o&7)||!HeapHas(o)) return 0;
+                                          const char *c=cls_name(o);
+                                          if(c&&strstr(c,"Level")&&!strstr(c,"Script")&&!strstr(c,"Streaming")&&!strstr(c,"Collection")&&!strstr(c,"Data")) return o;
+                          }
+                          return 0;
+          }
+          static void scanWorldOnce(void){
+                          if(g_World||!gChunks) return;
+                          int max=obj_limit(); if(max>400000) max=400000;
+                          for(int i=0;i<max;i++){
+                                          uint64_t o=obj_at(i);
+                                          if(o<0x10000||(o&7)) continue;
+                                          const char *c=cls_name(o);
+                                          if(!c||!strstr(c,"World")) continue;
+                                          if(strstr(c,"Settings")||strstr(c,"Subsystem")||strstr(c,"Data")||strstr(c,"Tile")) continue;
+                                          g_World=o;
+                                          return;
+                          }
+          }
           struct Idx{uint64_t gi[6];int gin;uint64_t lp[24];int lpn;uint64_t cm[16];int cmn;uint64_t pc[32];int pcn;uint64_t gs[16];int gsn;uint64_t ps[64];int psn;uint64_t wo[8];int won;};
           static Idx g_Idx;
           static void buildIndex(void){
@@ -1110,10 +1140,8 @@ jobs:
           static int32_t find_actor_arr(uint64_t lvl);
           static bool deriveWorldLevel(uint64_t actor){
                           if(!actor||(actor&7)||!HeapHas(actor)) return false;
-                          uint64_t lvl=r<uint64_t>(actor+0x20);
-                          if(lvl<0x10000||(lvl&7)||!HeapHas(lvl)) return false;
-                          const char *lc=cls_name(lvl);
-                          if(!lc||!strstr(lc,"Level")) return false;
+                          uint64_t lvl=lvlFromOuter(actor);
+                          if(!lvl) return false;
                           uint64_t w=0; int32_t wo=-1;
                           for(uint32_t o=0x8;o<0x200;o+=8){
                                           uint64_t v=r<uint64_t>(lvl+o);
@@ -1163,6 +1191,8 @@ jobs:
                                           uint64_t w=g_Idx.wo[i];
                                           if(w>0x10000&&cls_has(w,"World")&&!cls_has(w,"Settings")){g_World=w;return;}
                           }
+                          scanWorldOnce();
+                          if(g_World) return;
                           if(g_GS){
                                           uint64_t w=WorldFromOuter(g_GS);
                                           if(w){g_World=w;return;}
@@ -1657,10 +1687,10 @@ jobs:
                                           }
                           }
                           if(off_LOC>0&&off_ROOT>0) saveLoc(off_LOC,off_ROOT);
-                          ezlog("off LPC=%d cam=%d rot=%d psp=%d psn=%d root=%d loc=%d act=%d pawns=%d",off_LPC,off_CAM,off_ROT,off_PSP,off_PSN,off_ROOT,off_LOC,off_LACT,g_ActorN);
+                          ezlog("off LPC=%d cam=%d rot=%d psp=%d psn=%d root=%d loc=%d act=%d pawns=%d sane=%d",off_LPC,off_CAM,off_ROT,off_PSP,off_PSN,off_ROOT,off_LOC,off_LACT,g_ActorN,sanePawns());
                           g_Ready=true; g_Fails=0; g_Resolving=false; g_LastErr[0]=0; g_Dry=0; g_ListTime=time(NULL);
                           if(g_ActorN==0) strcpy(g_Status,"OK - pusto (lobby)");
-                          else if(!g_Level&&g_ActorN<10) strcpy(g_Status,"OK - lobby, wejdz do meczu");
+                          else if(!listHasReal()) strcpy(g_Status,"OK - lobby, wejdz do meczu");
                           else if(off_LOC<0) strcpy(g_Status,"OK - brak lokalizacji");
                           else if(off_CAM<0) strcpy(g_Status,"OK - bez kamery");
                           else if(!g_Pawn) strcpy(g_Status,"OK - brak pawna");
@@ -1800,10 +1830,10 @@ jobs:
                           g_CR.roll=0;
                           if(time(NULL)-g_RotLog>3){g_RotLog=time(NULL);ezlog("rot awaryjna");}
           }
-          static float focalPx(float w){
+          static float focalPx(float wd){
                           float th=tanf(g_FOV*(float)M_PI/360.f);
                           if(th<0.05f) th=0.05f;
-                          return (w*0.5f)/th;
+                          return (wd*0.5f)/th;
           }
           static bool W2S(const FVector &p,float *sx,float *sy){
                           float pr=g_CR.pitch*(float)M_PI/180,yr=g_CR.yaw*(float)M_PI/180;
@@ -1865,6 +1895,11 @@ jobs:
                                           uint64_t np=pickLocalPawnSafe();
                                           if(np) g_Pawn=np;
                                           g_PawnTime=time(NULL);
+                          }
+                          if(g_ActorN>3&&sanePawns()==0&&!g_Resolving&&time(NULL)-g_LastTry>4){
+                                          off_LOC=-1; off_ROOT=-1; g_LocN=0; dropLoc();
+                                          ezlog("brak sane - przeliczam loc");
+                                          dispatch_async(dispatch_get_global_queue(0,0),^{resolve();});
                           }
                           if(!Cam()){snprintf(g_Info,sizeof(g_Info),"brak kamery p=%d",g_ActorN);return;}
                           if(!g_CL.ok()) return;
@@ -1929,18 +1964,20 @@ jobs:
                           } else if(g_EntN>0) g_Dry=0;
                           float cd=-1;
                           if(g_Pawn){FVector pl=PLocP(g_Pawn);if(locSane(pl)) cd=(pl-g_CL).len();}
-                          snprintf(g_Info,sizeof(g_Info),"p=%d ent=%d prj=%d loc=%d cam=%.0f rot=%d",g_ActorN,g_EntN,prj,off_LOC,cd,off_ROT);
+                          snprintf(g_Info,sizeof(g_Info),"p=%d ent=%d prj=%d sane=%d loc=%d cam=%.0f rot=%d",g_ActorN,g_EntN,prj,sanePawns(),off_LOC,cd,off_ROT);
                           if(g_Cfg.aim&&best&&(!g_Panel||g_Panel.hidden)){
                                           FVector ap=AimPt(best);
-                                          FVector d=ap-g_CL;
-                                          float hyp=sqrtf(d.x*d.x+d.y*d.y);
-                                          if(hyp>1){
-                                                          float tp=atan2f(d.z,hyp)*180/(float)M_PI,
-                                                                          ty=atan2f(d.y,d.x)*180/(float)M_PI;
-                                                          if(ty<0) ty+=360;
-                                                          if(off_ROT>=0&&g_PC) aimWrite(g_PC+off_ROT,tp,ty,g_Cfg.smooth,g_Cfg.deadzone);
-                                                          uint64_t m=camLoc();
-                                                          if(m&&off_CAM>=0) aimWrite(m+off_CAM+0x1C,tp,ty,g_Cfg.smooth,g_Cfg.deadzone);
+                                          if(locSane(ap)){
+                                                          FVector d=ap-g_CL;
+                                                          float hyp=sqrtf(d.x*d.x+d.y*d.y);
+                                                          if(hyp>1){
+                                                                          float tp=atan2f(d.z,hyp)*180/(float)M_PI,
+                                                                                          ty=atan2f(d.y,d.x)*180/(float)M_PI;
+                                                                          if(ty<0) ty+=360;
+                                                                          if(off_ROT>=0&&g_PC) aimWrite(g_PC+off_ROT,tp,ty,g_Cfg.smooth,g_Cfg.deadzone);
+                                                                          uint64_t m=camLoc();
+                                                                          if(m&&off_CAM>=0) aimWrite(m+off_CAM+0x1C,tp,ty,g_Cfg.smooth,g_Cfg.deadzone);
+                                                          }
                                           }
                           }
           }
@@ -2097,7 +2134,7 @@ jobs:
                           [g_Panel addSubview:hd];
                           [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
                           UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                          t.text=@"EZFN 12.61.0 fix59";
+                          t.text=@"EZFN 12.61.0 fix60";
                           t.textColor=UIColor.whiteColor;
                           t.font=[UIFont boldSystemFontOfSize:15];
                           t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
