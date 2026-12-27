@@ -781,10 +781,10 @@ jobs:
                   for(uint32_t k=0;k+16<=n;k+=8){
                       uint64_t p=b[k/8];
                       int32_t nm=*(int32_t*)((uint8_t*)b+k+8), mxl=*(int32_t*)((uint8_t*)b+k+12);
-                      if(p<0x10000||(p&1)||nm<2||nm>24||mxl<nm||mxl>32) continue;
+                      if(p<0x10000||(p&1)||nm<2||nm>32||mxl<nm||mxl>64) continue;
                       uint16_t w2[4];
                       if(!mem_read(p,w2,8)) continue;
-                      if(w2[0]<0x20||w2[0]>0x7E||w2[1]) continue;
+                      if(w2[0]<0x20||w2[0]>0x7E) continue;
                       return (int32_t)(base+k);
                   }
               }
@@ -817,9 +817,9 @@ jobs:
           }
 
           static FVector PLoc(uint64_t p){
-              if(!p||off_ROOT<0||off_LOC<0) return FVector();
+              if(!p||off_ROOT<0||off_LOC<0) return FVector(1e9f,1e9f,1e9f);
               uint64_t rt=r<uint64_t>(p+off_ROOT);
-              return rt<0x10000?FVector():r<FVector>(rt+off_LOC);
+              return rt<0x10000?FVector(1e9f,1e9f,1e9f):r<FVector>(rt+off_LOC);
           }
 
           static uint64_t WorldFromOuter(uint64_t o){
@@ -929,13 +929,11 @@ jobs:
           static bool findLocalPC(void){
               if(!gChunks) return false;
 
-              /* 1) LocalPlayer -> PlayerController */
               for(int i=0;i<g_Idx.lpn;i++){
                   uint64_t lp=g_Idx.lp[i];
                   if(lp<0x10000) continue;
                   if(PCFromLP(lp)){ ezlog("pc z LocalPlayer"); return true; }
               }
-              /* 2) GameInstance -> LocalPlayers[] -> PlayerController */
               for(int i=0;i<g_Idx.gin;i++){
                   uint64_t gi=g_Idx.gi[i];
                   if(gi<0x10000) continue;
@@ -945,7 +943,6 @@ jobs:
                   if(lp&&PCFromLP(lp)){ ezlog("pc z GameInstance"); return true; }
               }
 
-              /* 3) skan - PlayerState i Pawn sa bonusem, nie warunkiem */
               uint64_t cand[48]; int32_t cps[48]; int n=0;
               scanObjs([&](uint64_t o){
                   if(n>=48) return;
@@ -1036,8 +1033,14 @@ jobs:
                   for(uint32_t o=0;o<0x400;o+=4){
                       FVector v=r<FVector>(c+o);
                       if(!v.ok()) continue;
+                      if(fabsf(v.x)>300000||fabsf(v.y)>300000||v.z<-20000||v.z>60000) continue;
                       float d=(v-cam).len();
-                      if(d<700&&d<bd){ bd=d; bo=(int32_t)o; }
+                      if(d>5&&d<30000&&d<bd){
+                          usleep(6000);
+                          FVector v2=r<FVector>(c+o);
+                          if(fabsf(v2.x-v.x)>2||fabsf(v2.y-v.y)>2) continue;
+                          bd=d; bo=(int32_t)o;
+                      }
                   }
                   if(bo>=0){ off_ROOT=(int32_t)po; off_LOC=bo; return true; }
               }
@@ -1232,8 +1235,9 @@ jobs:
                           for(uint32_t o=0;o<0x400;o+=4){
                               FVector v=r<FVector>(rt+o);
                               if(!v.ok()) continue;
+                              if(fabsf(v.x)>300000||fabsf(v.y)>300000||v.z<-20000||v.z>60000) continue;
                               float d=(v-cam).len();
-                              if(d<700&&d<bd){ bd=d; bo=(int32_t)o; }
+                              if(d>5&&d<30000&&d<bd){ bd=d; bo=(int32_t)o; }
                           }
                           off_LOC=bo;
                       }
@@ -1282,6 +1286,7 @@ jobs:
               g_LastErr[0]=0;
               if(!g_Pawn) strcpy(g_Status,"OK - czekam na pawna");
               else if(off_CAM<0) strcpy(g_Status,"OK - bez kamery");
+              else if(off_LOC<0) strcpy(g_Status,"OK - brak lokalizacji");
               else if(off_PCPS<0) strcpy(g_Status,"OK - bez PlayerState");
               else if(!g_GS&&g_Idx.psn==0) strcpy(g_Status,"OK - brak listy graczy");
               else strcpy(g_Status,"OK");
@@ -1677,7 +1682,7 @@ jobs:
               [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
               UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-              t.text=@"EZFN 12.61.0 fix23";
+              t.text=@"EZFN 12.61.0 fix24";
               t.textColor=UIColor.whiteColor;
               t.font=[UIFont boldSystemFontOfSize:15];
               t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
