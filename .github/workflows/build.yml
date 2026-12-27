@@ -851,10 +851,23 @@ jobs:
                   return l.ok()&&fabsf(l.x)<300000&&fabsf(l.y)<300000&&l.z>-20000&&l.z<60000;
           }
 
-          static int sanePawns(void){
-                  int ok=0;
-                  for(int i=0;i<g_ActorN&&i<16;i++) if(locSane(PLoc(g_ActorPawns[i]))) ok++;
-                  return ok;
+          static uint64_t camLoc(void){
+                  uint64_t m=0;
+                  if(g_CamMgr) m=g_CamMgr;
+                  else if(off_CAMM>=0&&g_PC) m=r<uint64_t>(g_PC+off_CAMM);
+                  return (m>0x10000&&off_CAM>=0)?m:0;
+          }
+
+          static bool camVec(FVector *out,FRotator *rot,float *fov){
+                  uint64_t m=camLoc();
+                  if(!m) return false;
+                  FVector l=r<FVector>(m+off_CAM+0x10);
+                  float f=r<float>(m+off_CAM+0x28);
+                  if(!l.ok()||f<20||f>160) return false;
+                  if(out) *out=l;
+                  if(rot) *rot=r<FRotator>(m+off_CAM+0x1C);
+                  if(fov) *fov=f;
+                  return true;
           }
 
           static uint64_t resolvePawn(uint64_t ps,int32_t off){
@@ -1126,6 +1139,55 @@ jobs:
                   }
           }
 
+          static bool discoverLoc(void){
+                  if(g_ActorN<1) return false;
+                  uint64_t sample[8]; int sn=0;
+                  for(int i=0;i<g_ActorN&&sn<8;i++) sample[sn++]=g_ActorPawns[i];
+                  if(sn<1) return false;
+
+                  int votes[256]; memset(votes,0,sizeof(votes));
+                  for(int i=0;i<sn;i++){
+                          uint64_t pn=sample[i];
+                          for(uint32_t o=0x8;o<0x800;o+=8){
+                                  uint64_t c=r<uint64_t>(pn+o);
+                                  if(c<0x10000||(c&7)||!HeapHas(c)) continue;
+                                  if(r<uint64_t>(c+0x20)!=pn) continue;
+                                  const char *cn=cls_name(c);
+                                  if(!cn||!strstr(cn,"Component")) continue;
+                                  if(votes[o>>3]<255) votes[o>>3]++;
+                          }
+                  }
+                  int bestR=-1,bestRV=0;
+                  for(uint32_t o=0x8;o<0x800;o+=8) if(votes[o>>3]>bestRV){ bestRV=votes[o>>3]; bestR=(int32_t)o; }
+                  if(bestR<0||bestRV<2) return false;
+
+                  FVector cam; bool haveCam=camVec(&cam,nullptr,nullptr);
+                  int bestO=-1,bestC=0;
+                  for(uint32_t o=0x40;o<0x400;o+=4){
+                          int c=0;
+                          for(int i=0;i<sn;i++){
+                                  uint64_t rt=r<uint64_t>(sample[i]+bestR);
+                                  if(rt<0x10000) continue;
+                                  FVector v=r<FVector>(rt+o);
+                                  if(!locSane(v)) continue;
+                                  if(haveCam&&(v-cam).len()>80000) continue;
+                                  c++;
+                          }
+                          if(c>bestC){ bestC=c; bestO=(int32_t)o; }
+                          if(bestC>=sn) break;
+                  }
+                  if(bestO<0||bestC<2) return false;
+                  off_ROOT=bestR; off_LOC=bestO;
+                  ezlog("loc odkryte root=%d loc=%d (%d/%d)%s",bestR,bestO,bestC,sn,haveCam?" [kam]":"");
+                  return true;
+          }
+
+          static int sanePawns(void){
+                  int ok=0;
+                  for(int i=0;i<g_ActorN&&i<16;i++) if(locSane(PLoc(g_ActorPawns[i]))) ok++;
+                  return ok;
+          }
+
           static void guessPSPawnOff(void){
                   if(off_PSP>=0||!g_GS||off_GSPS<0) return;
                   uint64_t d=r<uint64_t>(g_GS+off_GSPS);
@@ -1176,25 +1238,6 @@ jobs:
                                   }
                           }
                           if(bo>=0){ off_ROOT=(int32_t)po; off_LOC=bo; return true; }
-                  }
-                  return false;
-          }
-
-          static bool findRootNoCam(uint64_t pn){
-                  for(uint32_t po=0;po<0x800;po+=8){
-                          uint64_t c=r<uint64_t>(pn+po);
-                          if(c<0x10000||(c&7)||!HeapHas(c)) continue;
-                          const char *cn=cls_name(c);
-                          if(!cn||!strstr(cn,"Component")) continue;
-                          for(uint32_t o=0x80;o<0x200;o+=4){
-                                  FVector v=r<FVector>(c+o);
-                                  if(!locSane(v)) continue;
-                                  usleep(8000);
-                                  FVector v2=r<FVector>(c+o);
-                                  if(fabsf(v2.x-v.x)>2||fabsf(v2.y-v.y)>2) continue;
-                                  off_ROOT=(int32_t)po; off_LOC=(int32_t)o;
-                                  return true;
-                          }
                   }
                   return false;
           }
@@ -1312,22 +1355,15 @@ jobs:
                   if(g_CamMgr&&!cls_has(g_CamMgr,"CameraManager")){ g_CamMgr=0; off_CAM=-1; }
                   if(off_CAMM<0&&!g_CamMgr) camMgrFromPC();
                   if(off_CAMM<0&&!g_CamMgr) camMgrFromIndex();
-                  uint64_t mg=0;
-                  if(g_CamMgr) mg=g_CamMgr;
-                  if(!mg&&off_CAMM>=0&&g_PC){
-                          mg=r<uint64_t>(g_PC+off_CAMM);
-                          if(mg<0x10000){ off_CAMM=-1; mg=0; }
+                  if(!g_CamMgr&&off_CAMM>=0&&g_PC){
+                          uint64_t m=r<uint64_t>(g_PC+off_CAMM);
+                          if(m<0x10000) off_CAMM=-1;
                   }
-                  if(mg&&off_CAM<0){
+                  if(camLoc()&&off_CAM<0){
                           int32_t po=-1;
-                          if(povAt(mg,&po)) off_CAM=po;
+                          if(povAt(camLoc(),&po)) off_CAM=po;
                   }
-                  FVector cam;
-                  if(off_CAM>=0&&mg){
-                          cam=r<FVector>(mg+off_CAM+0x10);
-                          if(!cam.ok()){ off_CAM=-1; g_CamMgr=0; }
-                  }
-                  if(off_CAM<0) ezlog("brak kamery cm=%d pc=%d",g_Idx.cmn,g_Idx.pcn);
+                  if(!camLoc()) ezlog("brak kamery cm=%d pc=%d",g_Idx.cmn,g_Idx.pcn);
 
                   strcpy(g_Status,"lista");
                   refreshActors();
@@ -1347,8 +1383,11 @@ jobs:
                                   if(c>0x10000&&!(c&7)&&cls_has(c,"Pawn")){ g_Pawn=c; off_PCP=a; }
                           }
                   }
-                  if(off_LOC<0&&g_ActorN>0) findRootNoCam(g_ActorPawns[0]);
-                  if(g_ActorN>0&&off_LOC>=0&&off_CAM>=0){
+
+                  strcpy(g_Status,"lokalizacja");
+                  if(off_LOC<0&&g_ActorN>0) discoverLoc();
+                  FVector cam;
+                  if(camVec(&cam,nullptr,nullptr)&&g_ActorN>0&&off_LOC>=0){
                           uint64_t c6[6]; int cn=nearestN(cam,c6,6);
                           if(!g_Pawn){
                                   for(int i=0;i<cn;i++) if(isLocalPawn(c6[i])){ g_Pawn=c6[i]; ezlog("pawn lokalny po kamerze"); break; }
@@ -1357,10 +1396,12 @@ jobs:
                   }
                   if(g_ActorN>0){
                           g_SaneN=sanePawns();
-                          ezlog("loc sane=%d/%d",g_SaneN,g_ActorN<16?g_ActorN:16);
-                          if(off_LOC>=0&&g_SaneN<2&&g_ActorN>=2){
-                                  ezlog("loc niepewny - reset offsetow lokacji");
+                          int tot=g_ActorN<16?g_ActorN:16;
+                          ezlog("loc sane=%d/%d",g_SaneN,tot);
+                          if(off_LOC>=0&&tot>=4&&g_SaneN*2<tot){
+                                  ezlog("loc slabe - przeliczam");
                                   off_ROOT=-1; off_LOC=-1;
+                                  if(!discoverLoc()) ezlog("loc nadal zle");
                           }
                   }
                   if(g_Pawn&&off_PSPAWN<0){
@@ -1374,37 +1415,31 @@ jobs:
                   }
                   if(!g_PC&&g_Pawn) findPCFromPawn();
 
-                  if(g_Pawn&&off_LOC<0){
-                          bool ok=false;
-                          if(off_CAM>=0) ok=findRootByLoc(g_Pawn,cam);
-                          if(!ok) ok=findRootNoCam(g_Pawn);
-                          if(!ok) ezlog("brak root/loc");
-                  }
-                  if(g_Pawn&&off_LOC>=0&&off_CAM>=0){
+                  if(g_Pawn&&off_LOC<0&&camVec(&cam,nullptr,nullptr)) findRootByLoc(g_Pawn,cam);
+                  if(g_Pawn&&off_LOC>=0){
                           FVector pl=PLoc(g_Pawn);
-                          if(!locSane(pl)||(pl-cam).len()>2500){
-                                  ezlog("kamera daleko %.0f - przeliczam",locSane(pl)?(pl-cam).len():-1.f);
+                          if(locSane(pl)&&camVec(&cam,nullptr,nullptr)&&(pl-cam).len()>2500){
+                                  ezlog("kamera daleko %.0f - przeliczam",(pl-cam).len());
                                   g_CamMgr=0; off_CAM=-1;
-                                  if(camMgrFromIndex()&&off_CAM>=0){
-                                          FVector c2=r<FVector>(g_CamMgr+off_CAM+0x10);
-                                          if(c2.ok()) cam=c2;
-                                  }
+                                  camMgrFromIndex();
                           }
                   }
 
                   if(off_ROT<0&&off_CAM>=0&&g_PC){
-                          FRotator cr=r<FRotator>(mg+off_CAM+0x1C);
-                          for(int pass=0;pass<2&&off_ROT<0;pass++){
-                                  uint32_t lo=pass?8:0x100, hi=pass?0x800:0x400;
-                                  for(uint32_t o=lo;o<hi;o+=4){
-                                          float p=r<float>(g_PC+o), y=r<float>(g_PC+o+4);
-                                          if(fabsf(p)>89) continue;
-                                          if(fabsf(p-cr.pitch)>=3||fabsf(y-cr.yaw)>=3) continue;
-                                          if(fabsf(p)<0.05f&&fabsf(y)<0.05f) continue;
-                                          usleep(15000);
-                                          float p2=r<float>(g_PC+o), y2=r<float>(g_PC+o+4);
-                                          if(fabsf(p2-p)>0.4f||fabsf(y2-y)>0.4f) continue;
-                                          off_ROT=(int32_t)o; break;
+                          FRotator cr;
+                          if(camVec(nullptr,&cr,nullptr)){
+                                  for(int pass=0;pass<2&&off_ROT<0;pass++){
+                                          uint32_t lo=pass?8:0x100, hi=pass?0x800:0x400;
+                                          for(uint32_t o=lo;o<hi;o+=4){
+                                                  float p=r<float>(g_PC+o), y=r<float>(g_PC+o+4);
+                                                  if(fabsf(p)>89) continue;
+                                                  if(fabsf(p-cr.pitch)>=3||fabsf(y-cr.yaw)>=3) continue;
+                                                  if(fabsf(p)<0.05f&&fabsf(y)<0.05f) continue;
+                                                  usleep(15000);
+                                                  float p2=r<float>(g_PC+o), y2=r<float>(g_PC+o+4);
+                                                  if(fabsf(p2-p)>0.4f||fabsf(y2-y)>0.4f) continue;
+                                                  off_ROT=(int32_t)o; break;
+                                          }
                                   }
                           }
                   }
@@ -1505,21 +1540,13 @@ jobs:
 
           static bool Cam(void){
                   if(!g_Ready) return false;
-                  uint64_t mg=0;
-                  if(g_CamMgr) mg=g_CamMgr;
-                  else if(off_CAMM>=0&&g_PC) mg=r<uint64_t>(g_PC+off_CAMM);
-                  if(mg<0x10000||off_CAM<0) return false;
-                  if(!cls_has(mg,"CameraManager")){ if(g_CamMgr) g_CamMgr=0; return false; }
-                  FVector l=r<FVector>(mg+off_CAM+0x10);
-                  float f=r<float>(mg+off_CAM+0x28);
-                  if(!l.ok()||f<20||f>160) return false;
+                  FVector l; FRotator rot; float f;
+                  if(!camVec(&l,&rot,&f)) return false;
                   if(g_Pawn&&off_LOC>=0){
                           FVector pl=PLoc(g_Pawn);
-                          if(locSane(pl)&&(pl-l).len()>2500) return false;
+                          if(locSane(pl)&&(pl-l).len()>3000) return false;
                   }
-                  g_CL=l;
-                  g_CR=r<FRotator>(mg+off_CAM+0x1C);
-                  g_FOV=f;
+                  g_CL=l; g_CR=rot; g_FOV=f;
                   return true;
           }
 
@@ -1588,19 +1615,7 @@ jobs:
                   Collect(ls,st,&n);
 
                   if(!Cam()){
-                          if(!g_Pawn) return;
-                          FVector l=PLoc(g_Pawn);
-                          if(!locSane(l)) return;
-                          FRotator rr;
-                          if(off_ROOT>=0&&off_LOC>=0){
-                                  uint64_t rt=r<uint64_t>(g_Pawn+off_ROOT);
-                                  if(rt>0x10000) rr=r<FRotator>(rt+off_LOC+0xC);
-                          }
-                          if(rr.pitch<-90||rr.pitch>90||rr.yaw<-180||rr.yaw>180) rr=FRotator{0,0,0};
-                          if(off_ROT>=0&&g_PC) rr=r<FRotator>(g_PC+off_ROT);
-                          g_CL=FVector(l.x,l.y,l.z+65);
-                          g_CR=rr;
-                          g_FOV=80;
+                          if(!camVec(&g_CL,&g_CR,&g_FOV)) return;
                   }
                   if(!g_CL.ok()) return;
 
@@ -1844,7 +1859,7 @@ jobs:
                   [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
                   UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                  t.text=@"EZFN 12.61.0 fix34";
+                  t.text=@"EZFN 12.61.0 fix35";
                   t.textColor=UIColor.whiteColor;
                   t.font=[UIFont boldSystemFontOfSize:15];
                   t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
@@ -2147,4 +2162,4 @@ jobs:
         with:
           name: EzMenu
           path: EzMenu.dylib
-          if-no-files-found: noerror
+          if-no-files-found: never
