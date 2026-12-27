@@ -55,27 +55,23 @@ jobs:
                           FRotator():pitch(0),yaw(0),roll(0){}
                           FRotator(float p,float y,float r):pitch(p),yaw(y),roll(r){}
           };
-          struct Cfg { bool box=true,name=true,dist=true,aim=false; float smooth=0.35f,range=6000.f; };
+          struct Cfg { bool box=true,name=true,aim=false; float smooth=0.35f,range=6000.f; };
           static Cfg g_Cfg;
 
           static mach_port_t gTask=MACH_PORT_NULL;
           static bool g_MemInit=false;
           static FILE *gLog=nullptr;
           static char g_Status[128]="start";
-          static char g_Info[128]="";
           static bool g_Ready=false;
           static int g_Dry=0,g_EntN=0,g_EntN2=0;
           static float g_FOV=90;
-          static FVector g_CL;
-          static FRotator g_CR;
-          static uint64_t g_LP=0,g_CamMgr=0,g_LocalPS=0;
-          static bool g_PCWeak=false,g_PClp=false;
           static bool g_ImgDone=false;
           static int g_ObjTries=0,g_VerOK=0,g_VerTot=0,g_BestSc=0,g_BestSt=0;
           static uint64_t g_BestCh=0,g_GObjAddr=0;
           static int g_ObjLayout=0;
           static CGRect g_Bounds;
           static int32_t off_POV=-1;
+          static time_t g_LastResolve=0,g_LastAttach=0,g_LastFull=0;
 
           static void ezlog(const char *fmt, ...) {
                           if(!gLog){
@@ -759,28 +755,6 @@ jobs:
                           for(int i=0;i<g_ActorN;i++){ int k=pawnRank(cls_name(g_ActorPawns[i])); if(k>=0&&k<=2) return true; }
                           return false;
           }
-          static bool sanePawns(void){
-                          int n=0;
-                          for(int i=0;i<g_ActorN;i++) if(locSane(PLocP(g_ActorPawns[i]))) n++;
-                          g_SaneN=n;
-                          return n>=1;
-          }
-          static uint64_t nearestRealToCam(float minD,float maxD,float *outd){
-                          FVector cam;
-                          if(!camLocFresh(&cam,nullptr)) return 0;
-                          uint64_t best=0; float bd=1e9f;
-                          for(int i=0;i<g_ActorN;i++){
-                                          uint64_t p=g_ActorPawns[i];
-                                          if(isDrone(p)) continue;
-                                          FVector l=PLocP(p);
-                                          if(!locSane(l)) continue;
-                                          float d=(l-cam).len();
-                                          if(d<minD||d>maxD) continue;
-                                          if(d<bd){ bd=d; best=p; }
-                          }
-                          if(outd) *outd=bd;
-                          return best;
-          }
           static uint64_t pickLocalPawn(void){
                           FVector cam; bool hc=camLocFresh(&cam,nullptr);
                           uint64_t best=0; int bestSc=-9999;
@@ -833,7 +807,6 @@ jobs:
                                           if(g_Idx.lvn<12&&strstr(c,"Level")&&!strstr(c,"Script")&&!strstr(c,"Sequence")&&!strstr(c,"Streaming")&&!strstr(c,"Collection")&&!strstr(c,"Data")){ g_Idx.lv[g_Idx.lvn++]=o; return; }
                           },3000000,time(NULL)+45);
                           ezlog("idx gi=%d lp=%d cm=%d pc=%d gs=%d ps=%d w=%d lv=%d",g_Idx.gin,g_Idx.lpn,g_Idx.cmn,g_Idx.pcn,g_Idx.gsn,g_Idx.psn,g_Idx.won,g_Idx.lvn);
-                          snprintf(g_Info,sizeof(g_Info),"pc=%d ps=%d gs=%d lv=%d",g_Idx.pcn,g_Idx.psn,g_Idx.gsn,g_Idx.lvn);
           }
           static int pcRank(uint64_t o){
                           const char *c=cls_name(o);
@@ -847,24 +820,18 @@ jobs:
                           if(!pc||(pc&7)||!HeapHas(pc)) return false;
                           return pcRank(pc)>0;
           }
-          static bool addCand2(uint64_t *cand,int *csc,int *coff,int *n,uint64_t pc,int off,int bonus){
-                          if(!PCOk(pc)||*n>=32) return false;
-                          int sc=pcRank(pc)*10+bonus;
-                          cand[*n]=pc; csc[*n]=sc; coff[*n]=off; (*n)++;
-                          return true;
-          }
           static bool findLocalPC(void){
                           if(!gChunks) return false;
-                          uint64_t cand[32]; int csc[32],coff[32],n=0;
+                          uint64_t cand[32]; int csc[32],n=0;
                           for(int i=0;i<g_Idx.pcn&&n<32;i++){
                                           uint64_t pc=g_Idx.pc[i];
                                           if(!PCOk(pc)) continue;
-                                          int b=0;
+                                          int b=pcRank(pc)*10;
                                           if(find_ptr(pc,0x800,"NetConnection")>=0) b+=30;
                                           if(find_ptr(pc,0x800,"CameraManager")>=0) b+=60;
                                           if(find_ptr(pc,0x800,"PlayerState")>=0) b+=20;
                                           if(g_Pawn&&find_ptr(pc,0x800,"Pawn")>=0) b+=40;
-                                          addCand2(cand,csc,coff,&n,pc,0,b);
+                                          cand[n]=pc; csc[n]=b; n++;
                           }
                           int best=-1,bsc=-1000000;
                           for(int i=0;i<n;i++) if(csc[i]>bsc){ bsc=csc[i]; best=i; }
@@ -1118,13 +1085,6 @@ jobs:
                           g_GS=0;
                           for(int i=0;i<g_Idx.gsn;i++) if(cls_has(g_Idx.gs[i],"GameState")){ g_GS=g_Idx.gs[i]; return; }
           }
-          static bool povAt(uint64_t mg,int32_t *po){
-                          for(uint32_t o=0x8;o<0x200;o+=4){
-                                          int32_t v=r<int32_t>(mg+o);
-                                          if(v>100&&v<20000){ if(po) *po=(int32_t)o; return true; }
-                          }
-                          return false;
-          }
           static void discoverCamOff(uint64_t mg){
                           if(off_CAM>=0) return;
                           FVector pl=PLocP(g_Pawn);
@@ -1207,15 +1167,16 @@ jobs:
                           pickGS();
                           ensureWorld();
                           findLevel();
-                          if(off_LOC<0){ discoverLoc(); }
+                          if(off_LOC<0) discoverLoc();
                           guessPSPawnOff();
                           if(!g_CamMgr) FAIL("cam");
                           else if(off_LOC<0) FAIL("loc");
                           else g_Ready=true;
                           ezlog("off LPC=%d cam=%d rot=%d psp=%d psn=%d root=%d loc=%d act=%d pawns=%d lvl=%p",
                                           off_LPC,off_CAM,off_ROT,off_PSP,off_PSN,off_ROOT,off_LOC,off_LACT,g_ActorN,(void*)g_Level);
-                          if(g_ActorN<8) scanPawnsGlobal(); else refreshActorsFast();
-                          snprintf(g_Status,sizeof(g_Status),"OK act=%d pawn=%d lvl=%p",off_LACT,g_ActorN,(void*)g_Level);
+                          if(g_ActorN<8&&time(NULL)-g_LastFull>10){ g_LastFull=time(NULL); scanPawnsGlobal(); }
+                          else if(g_ActorN>=8) refreshActorsFast();
+                          snprintf(g_Status,sizeof(g_Status),"act=%d pawn=%d lvl=%d",off_LACT,g_ActorN,g_Level?1:0);
           }
 
           struct Ent { uint64_t p; float dist; float x1,y1,x2,y2; char lb[32]; bool ok; };
@@ -1356,45 +1317,166 @@ jobs:
                           }
           }
           @end
+
+          static UILabel *g_St=nil;
+          static UIView *g_Panel=nil;
+          static UIButton *g_Btn=nil;
           @interface PassView : UIView
           @property (nonatomic,strong) EspLayer *esp;
           @end
           @implementation PassView
           - (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
                           UIView *v=[super hitTest:p withEvent:e];
-                          return v==self?nil:v;
+                          if(!v||v==self||v==self.esp) return nil;
+                          return v;
           }
-          - (void)layoutSubviews { [super layoutSubviews]; g_Bounds=self.bounds; self.esp.frame=self.bounds; }
+          - (void)layoutSubviews {
+                          [super layoutSubviews];
+                          g_Bounds=self.bounds;
+                          self.esp.frame=self.bounds;
+          }
           @end
 
           static UIWindow *g_Win=nil;
           static PassView *g_View=nil;
           static CADisplayLink *g_Link=nil;
-          static void tick(void){
-                          if(g_View) g_Bounds=g_View.bounds;
-                          if(!g_Ready) resolve();
-                          [g_View.esp setNeedsDisplay];
-                          aimTick();
+
+          static void saveCfg(void){
+                          NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+                          [d setBool:g_Cfg.box forKey:@"ez.box"];
+                          [d setBool:g_Cfg.name forKey:@"ez.name"];
+                          [d setBool:g_Cfg.aim forKey:@"ez.aim"];
+                          [d setDouble:g_Cfg.range forKey:@"ez.range"];
+                          [d synchronize];
           }
-          static void ensureAttached(void){
-                          if(g_View&&g_View.window) return;
-                          UIWindow *w=nil;
+          static void loadCfg(void){
+                          NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+                          if([d objectForKey:@"ez.box"]) g_Cfg.box=[d boolForKey:@"ez.box"];
+                          if([d objectForKey:@"ez.name"]) g_Cfg.name=[d boolForKey:@"ez.name"];
+                          if([d objectForKey:@"ez.aim"]) g_Cfg.aim=[d boolForKey:@"ez.aim"];
+                          if([d objectForKey:@"ez.range"]) g_Cfg.range=(float)[d doubleForKey:@"ez.range"];
+          }
+
+          @interface EZCtl : NSObject
+          + (instancetype)sh;
+          - (void)toggle;
+          - (void)swChanged:(UISwitch*)s;
+          - (void)slChanged:(UISlider*)s;
+          - (void)drag:(UIPanGestureRecognizer*)g;
+          @end
+          static EZCtl *g_Ctl=nil;
+          @implementation EZCtl
+          + (instancetype)sh { static EZCtl *o=nil; if(!o) o=[EZCtl new]; return o; }
+          - (void)toggle { if(g_Panel) g_Panel.hidden=!g_Panel.hidden; }
+          - (void)swChanged:(UISwitch*)s {
+                          if(s.tag==1) g_Cfg.box=s.isOn;
+                          if(s.tag==2) g_Cfg.name=s.isOn;
+                          if(s.tag==3) g_Cfg.aim=s.isOn;
+                          saveCfg();
+          }
+          - (void)slChanged:(UISlider*)s { g_Cfg.range=s.value; saveCfg(); }
+          - (void)drag:(UIPanGestureRecognizer*)g {
+                          if(!g_Btn) return;
+                          CGPoint t=[g translationInView:g_View];
+                          CGPoint c=g_Btn.center;
+                          c.x+=t.x; c.y+=t.y;
+                          g_Btn.center=c;
+                          [g setTranslation:CGPointZero inView:g_View];
+                          if(g_Panel&&!g_Panel.hidden){
+                                          CGRect f=g_Panel.frame;
+                                          f.origin.x=c.x-8;
+                                          f.origin.y=c.y+30;
+                                          g_Panel.frame=f;
+                          }
+          }
+          @end
+
+          static UISwitch *mkSw(CGFloat y,NSString *t,int tag,BOOL on){
+                          UISwitch *s=[[UISwitch alloc] initWithFrame:CGRectMake(150,y,51,31)];
+                          s.onTintColor=[UIColor colorWithRed:0.2 green:0.8 blue:0.4 alpha:1];
+                          s.on=on; s.tag=tag;
+                          [s addTarget:[EZCtl sh] action:@selector(swChanged:) forControlEvents:UIControlEventValueChanged];
+                          UILabel *l=[[UILabel alloc] initWithFrame:CGRectMake(10,y+4,135,24)];
+                          l.text=t; l.textColor=[UIColor whiteColor]; l.font=[UIFont boldSystemFontOfSize:12];
+                          l.tag=tag+10;
+                          [g_Panel addSubview:l];
+                          [g_Panel addSubview:s];
+                          return s;
+          }
+          static void buildMenu(CGRect b){
+                          g_View=[[PassView alloc] initWithFrame:b];
+                          g_View.backgroundColor=[UIColor clearColor];
+                          g_View.userInteractionEnabled=YES;
+                          g_View.esp=[[EspLayer alloc] initWithFrame:b];
+                          g_View.esp.backgroundColor=[UIColor clearColor];
+                          g_View.esp.userInteractionEnabled=NO;
+                          [g_View addSubview:g_View.esp];
+
+                          g_Btn=[UIButton buttonWithType:UIButtonTypeCustom];
+                          g_Btn.frame=CGRectMake(14,60,46,46);
+                          g_Btn.backgroundColor=[UIColor colorWithRed:0.1 green:0.1 blue:0.12 alpha:0.85];
+                          g_Btn.layer.cornerRadius=10;
+                          g_Btn.layer.borderWidth=1.2f;
+                          g_Btn.layer.borderColor=[UIColor colorWithRed:0.2 green:0.9 blue:0.5 alpha:1].CGColor;
+                          [g_Btn setTitle:@"EZ" forState:UIControlStateNormal];
+                          [g_Btn setTitleColor:[UIColor colorWithRed:0.2 green:0.9 blue:0.5 alpha:1] forState:UIControlStateNormal];
+                          g_Btn.titleLabel.font=[UIFont boldSystemFontOfSize:15];
+                          [g_Btn addTarget:[EZCtl sh] action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
+                          [g_Btn addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:[EZCtl sh] action:@selector(drag:)]];
+                          [g_View addSubview:g_Btn];
+
+                          g_Panel=[[UIView alloc] initWithFrame:CGRectMake(14,110,210,250)];
+                          g_Panel.backgroundColor=[UIColor colorWithRed:0.06 green:0.06 blue:0.08 alpha:0.92];
+                          g_Panel.layer.cornerRadius=12;
+                          g_Panel.layer.borderWidth=1;
+                          g_Panel.layer.borderColor=[UIColor colorWithRed:0.2 green:0.9 blue:0.5 alpha:0.6].CGColor;
+                          g_Panel.hidden=YES;
+
+                          UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(10,8,190,20)];
+                          t.text=@"EZFN 12.61.0";
+                          t.textColor=[UIColor colorWithRed:0.2 green:0.9 blue:0.5 alpha:1];
+                          t.font=[UIFont boldSystemFontOfSize:13];
+                          [g_Panel addSubview:t];
+
+                          mkSw(36,@"Box",1,g_Cfg.box);
+                          mkSw(72,@"Dystans",2,g_Cfg.name);
+                          mkSw(108,@"Aimbot",3,g_Cfg.aim);
+
+                          UISlider *sl=[[UISlider alloc] initWithFrame:CGRectMake(10,146,190,28)];
+                          sl.minimumValue=1000; sl.maximumValue=12000; sl.value=g_Cfg.range;
+                          sl.tintColor=[UIColor colorWithRed:0.2 green:0.9 blue:0.5 alpha:1];
+                          [sl addTarget:[EZCtl sh] action:@selector(slChanged:) forControlEvents:UIControlEventValueChanged];
+                          [g_Panel addSubview:sl];
+                          UILabel *sl2=[[UILabel alloc] initWithFrame:CGRectMake(10,172,190,14)];
+                          sl2.text=@"zasieg aimbota";
+                          sl2.textColor=[UIColor lightGrayColor];
+                          sl2.font=[UIFont systemFontOfSize:10];
+                          [g_Panel addSubview:sl2];
+
+                          g_St=[[UILabel alloc] initWithFrame:CGRectMake(10,190,190,50)];
+                          g_St.numberOfLines=4;
+                          g_St.textColor=[UIColor colorWithRed:0.75 green:0.95 blue:0.8 alpha:1];
+                          g_St.font=[UIFont systemFontOfSize:9];
+                          g_St.text=@"start";
+                          [g_Panel addSubview:g_St];
+
+                          [g_View addSubview:g_Panel];
+          }
+          static UIWindow *keyWin(void){
                           for(UIScene *sc in UIApplication.sharedApplication.connectedScenes)
                                           if([sc isKindOfClass:[UIWindowScene class]])
-                                                          for(UIWindow *x in ((UIWindowScene*)sc).windows) if(x.isKeyWindow) w=x;
-                          if(!w&&UIApplication.sharedApplication.windows.count) w=UIApplication.sharedApplication.windows.firstObject;
+                                                          for(UIWindow *w in ((UIWindowScene*)sc).windows) if(w.isKeyWindow) return w;
+                          if(UIApplication.sharedApplication.windows.count) return UIApplication.sharedApplication.windows.firstObject;
+                          return nil;
+          }
+          static void ensureAttached(void){
+                          UIWindow *w=keyWin();
                           if(!w) return;
-                          if(!g_View){
-                                          g_View=[[PassView alloc] initWithFrame:w.bounds];
-                                          g_View.backgroundColor=[UIColor clearColor];
-                                          g_View.userInteractionEnabled=NO;
-                                          g_View.esp=[[EspLayer alloc] initWithFrame:w.bounds];
-                                          g_View.esp.backgroundColor=[UIColor clearColor];
-                                          g_View.esp.userInteractionEnabled=NO;
-                                          [g_View addSubview:g_View.esp];
+                          if(!g_View) buildMenu(w.bounds);
+                          if(g_View.superview!=w){
+                                          [w addSubview:g_View];
+                                          g_View.frame=w.bounds;
                           }
-                          g_Win=w;
-                          [w addSubview:g_View];
                           [w bringSubviewToFront:g_View];
                           g_Bounds=w.bounds;
                           if(!g_Link){
@@ -1402,12 +1484,20 @@ jobs:
                                           [g_Link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
                           }
           }
+          static void tick(void){
+                          time_t n=time(NULL);
+                          if(n-g_LastAttach>=1){ g_LastAttach=n; ensureAttached(); }
+                          if(g_View) g_Bounds=g_View.bounds;
+                          if(!g_Ready&&n-g_LastResolve>=1){ g_LastResolve=n; resolve(); }
+                          if(g_View) [g_View.esp setNeedsDisplay];
+                          if(g_St) g_St.text=[NSString stringWithFormat:@"%s\nent=%d obj=%d",g_Status,g_EntN2,0];
+                          aimTick();
+          }
           __attribute__((constructor)) static void ezctor(void){
-                          dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(4*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+                          dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+                                          loadCfg();
                                           ensureAttached();
-                                          dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-                                                          resolve();
-                                          });
+                                          g_LastAttach=time(NULL);
                           });
           }
           EOF
