@@ -14,8 +14,9 @@ jobs:
       - name: deps
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld git file
+          sudo apt-get install -y -qq clang lld git file binutils
 
+      
       - name: sdk
         run: |
           git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git sdks
@@ -41,6 +42,8 @@ jobs:
           #include <dlfcn.h>
           #include <math.h>
           #include <time.h>
+          #include <unistd.h>
+          #include <sys/stat.h>
 
           struct FVector { float x,y,z;
             FVector():x(0),y(0),z(0){}
@@ -51,22 +54,29 @@ jobs:
             bool ok()const{return isfinite(x)&&isfinite(y)&&isfinite(z)&&len()<2e6f;}
           };
           struct FRotator { float pitch,yaw,roll; };
-          struct Cfg { bool esp=true,box=true,name=true,dist=true,aim=false; float fov=45,smooth=4,distMax=400,deadzone=.5f; int hitbox=0; };
+          struct Cfg { bool esp=true,box=true,name=true,dist=true,aim=false,line=true; float fov=45,smooth=4,distMax=400,deadzone=.5f; int hitbox=0; };
           static Cfg g_Cfg;
 
           enum { HB_HEAD=0, HB_CHEST=1, HB_PELVIS=2 };
           enum { SK_IMAGE=0, SK_HEAP=1 };
-          static bool g_Ready=false, g_Resolving=false, g_MemInit=false;
+          static bool g_Ready=false, g_Resolving=false, g_MemInit=false, g_ImgDone=false;
           static volatile bool g_Force=false;
-          static char g_Status[128]="start";
+          static char g_Status[96]="start";
+          static char g_LastErr[96]="";
+          static char g_Info[96]="";
 
-          static int g_ReadFails=0, g_Fails=0, g_ObjTries=0;
-          static time_t g_LastTry=0;
+          static int g_ReadFails=0, g_Fails=0, g_ObjTries=0, g_VerOK=0, g_VerTot=0;
+          static uint64_t g_BestCh=0;
+          static int g_BestSc=0, g_BestSt=0;
+          static time_t g_LastTry=0, g_IdxTime=0;
           static vm_map_t gTask=MACH_PORT_NULL;
           static FILE *gLog=nullptr;
           static UIView *g_Root=nullptr,*g_Panel=nullptr,*g_Fab=nullptr,*g_Esp=nullptr;
+          static UIView *g_LogV=nullptr;
+          static UITextView *g_LogTV=nullptr;
+          static UIButton *g_LogCp=nullptr,*g_LogCz=nullptr;
           static UIScrollView *g_Scroll=nullptr;
-          static UILabel *g_St=nullptr;
+          static UILabel *g_St=nullptr,*g_Err=nullptr,*g_SL[3]={nullptr,nullptr,nullptr};
           static CADisplayLink *g_Link=nullptr;
           static CGRect g_Bounds;
           static int g_EntN=0;
@@ -75,6 +85,8 @@ jobs:
             if(!gLog){
               char p[512];
               snprintf(p,sizeof(p),"%s/ezmenu.log",NSTemporaryDirectory().UTF8String);
+              struct stat st;
+              if(!stat(p,&st)&&st.st_size>262144) unlink(p);
               gLog=fopen(p,"a");
               if(!gLog) return;
             }
@@ -134,6 +146,11 @@ jobs:
           }
 
           static void take_image(uint32_t i){
+            const struct mach_header_64 *h=(const struct mach_header_64*)nullptr;
+            (void)h;
+          }
+
+          static void take_img(uint32_t i){
             const struct mach_header_64 *h=(const struct mach_header_64*)_dyld_get_image_header(i);
             intptr_t sl=_dyld_get_image_vmaddr_slide(i);
             if(!h||h->magic!=MH_MAGIC_64) return;
@@ -188,7 +205,7 @@ jobs:
             uint32_t n=_dyld_image_count();
             for(uint32_t i=0;i<n;i++){
               if(i&&!name_matches(_dyld_get_image_name(i))) continue;
-              take_image(i);
+              take_img(i);
             }
             int g=0;
             walk(0x10000,0,&g);
@@ -236,12 +253,57 @@ jobs:
             return gNameBuf;
           }
 
+          static uint64_t obj_at(int32_t i){
+            if(!gChunks||i<0||i>=gNum) return 0;
+            uint64_t c=r<uint64_t>((uint64_t)gChunks+(i>>16)*8);
+            return c<0x10000?0:r<uint64_t>(c+(uint64_t)(i&0xFFFF)*gStride);
+          }
+
+          static bool ObjShape(uint64_t o){
+            if(o<0x10000||(o&7)||!HeapHas(o)) return false;
+            uint64_t c=r<uint64_t>(o+0x10);
+            if(c<0x10000||(c&7)||!HeapHas(c)) return false;
+            int32_t ci=r<int32_t>(c+0x0C);
+            if(ci<1||ci>=gNum) return false;
+            if(obj_at(ci)!=c) return false;
+            int32_t ni=r<int32_t>(o+0x18);
+            if(ni<0||ni>0x8000000) return false;
+            uint64_t ou=r<uint64_t>(o+0x20);
+            if(ou&&!HeapHas(ou)) return false;
+            return true;
+          }
+          static bool ObjAt(uint64_t o,int32_t i){
+            return ObjShape(o)&&r<int32_t>(o+0x0C)==i;
+          }
+
+          /* FIX: naglowek "None" to 0x0100 (dlugosc >>6), nie 0x0008 */
+          static bool nameBlockAt(uint64_t v){
+            uint8_t b[8];
+            if(!mem_read(v,b,8)) return false;
+            uint16_t h=(uint16_t)(b[0]|(b[1]<<8));
+            if(h!=0x0100&&h!=0x0008) return false;
+            return !memcmp(b+2,"None\0",5);
+          }
+
           static bool NamesSane(void){
             const char *n0=NameEntry(0);
             if(!n0||strcmp(n0,"None")) return false;
-            int p=0;
-            for(int32_t i=1;i<=16;i++){ const char *s=NameEntry(i); if(s&&strstr(s,"Property")) p++; }
-            return p>=3;
+            int good=0;
+            for(int32_t i=1;i<=300;i++){
+              const char *s=NameEntry(i);
+              if(s&&s[0]>=32&&s[0]<=126) good++;
+            }
+            if(good<150) return false;
+            int marks=0, seen=0;
+            for(int32_t i=0;i<40;i++){
+              uint64_t o=obj_at(i);
+              if(!o||!ObjShape(o)) continue;
+              seen++;
+              const char *s=NameEntry(r<int32_t>(o+0x18));
+              if(!s) continue;
+              if(!strcmp(s,"Object")||!strcmp(s,"Package")||!strcmp(s,"Class")) marks++;
+            }
+            return seen>=10&&marks>=1;
           }
 
           static bool TryNames(uint64_t c,int sh,int ls){
@@ -264,18 +326,11 @@ jobs:
             uint64_t a=(uint64_t)sym("GNames");
             if(!a) a=(uint64_t)sym("_GNames");
             if(!a) return false;
-            static const int o[]={0xD8,0x10,8,0,0x18,0x20,0x28,0x30,0x48};
+            static const int o[]={0x10,0xD8,8,0,0x18,0x20,0x28,0x30,0x48};
             uint64_t v=r<uint64_t>(a);
             if(v>=0x10000) for(int i=0;i<9;i++) if(TrySlot(v+o[i])) return true;
             for(int i=0;i<9;i++) if(TrySlot(a+o[i])) return true;
             return false;
-          }
-
-          static uint64_t g_AA[128], g_AB[128];
-          static int g_An=0, g_Aw=0, g_RT=0;
-          static void pushA(uint64_t a,bool s){
-            if(s){ if(g_An<128) g_AA[g_An++]=a; }
-            else if(g_Aw<128) g_AB[g_Aw++]=a;
           }
 
           static void buildOrder(int f,uint64_t mn,uint64_t mx){
@@ -296,70 +351,30 @@ jobs:
             return !memcmp(b+2,"None",4);
           }
 
-          static void ScanAnchors(int f,time_t dl){
-            const size_t CH=4<<20;
+          static bool ScanSig(int f,time_t dl){
+            const size_t CH=2<<20;
             uint8_t *b=(uint8_t*)malloc(CH+64);
-            if(!b) return;
-            buildOrder(f,0x10000,0x10000000ULL);
+            if(!b) return false;
+            buildOrder(f,0,0xFFFFFFFFULL);
             for(int k=0;k<g_OrderN;k++){
               int i=g_Order[k];
-              if(g_An>=128) break;
-              for(uint64_t a=gSegs[i].s;a+32<gSegs[i].e;a+=CH){
-                if(time(NULL)>dl||g_An>=128){ free(b); return; }
+              for(uint64_t a=gSegs[i].s;a+0x40<gSegs[i].e;a+=CH){
+                if(time(NULL)>dl){ free(b); return false; }
                 size_t l=(size_t)((gSegs[i].e-a)<CH?(gSegs[i].e-a):CH);
+                if(l<0x40) break;
                 read_soft(a,b,l);
-                if(l<32) break;
-                for(size_t o=2;o+24<l;o++){
-                  uint8_t c=b[o];
-                  if(c==0x4E){
-                    if(b[o+1]!=0x6F||b[o+2]!=0x6E||b[o+3]!=0x65||b[o+4]) continue;
-                    uint16_t h=(uint16_t)(b[o-2]|(b[o-1]<<8));
-                    if(lenOf(h,6)==4||lenOf(h,1)==4) pushA(a+o,false);
-                  } else if(c==0x42){
-                    if(o<16||memcmp(b+o,"ByteProperty",12)) continue;
-                    uint16_t h2=(uint16_t)(b[o-2]|(b[o-1]<<8));
-                    if(lenOf(h2,6)!=12&&lenOf(h2,1)!=12) continue;
-                    uint16_t h1=(uint16_t)(b[o-9]|(b[o-8]<<8));
-                    if(lenOf(h1,6)!=4&&lenOf(h1,1)!=4) continue;
-                    if(memcmp(b+o-7,"None\0",5)) continue;
-                    pushA(a+o-9,true);
-                  }
+                size_t lm=l&~(size_t)7;
+                for(size_t o=0;o+8<=lm;o+=8){
+                  uint64_t v=*(uint64_t*)(b+o);
+                  if(v&7) continue;
+                  if(!HeapHas(v)) continue;
+                  if(!nameBlockAt(v)) continue;
+                  if(TrySlot(a+o)){ free(b); return true; }
                 }
               }
             }
             free(b);
-          }
-
-          static uint64_t hKey[512];
-          static uint8_t hUsed[512];
-          static inline uint32_t hsh(uint64_t v){ return (uint32_t)((v*0x9E3779B97F4A7C15ULL)>>55)&511; }
-          static void hBuild(void){
-            memset(hUsed,0,512);
-            for(int p=0;p<2;p++){
-              uint64_t *a=p?g_AB:g_AA;
-              int n=p?g_Aw:g_An;
-              for(int i=0;i<n;i++){
-                uint32_t h=hsh(a[i]);
-                while(hUsed[h]) h=(h+1)&511;
-                hUsed[h]=1; hKey[h]=a[i];
-              }
-            }
-          }
-          static inline bool hHas(uint64_t v){
-            uint32_t h=hsh(v);
-            for(int i=0;i<8;i++){
-              if(!hUsed[h]) return false;
-              if(hKey[h]==v) return true;
-              h=(h+1)&511;
-            }
             return false;
-          }
-
-          static bool TestSlot(uint64_t s){
-            uint64_t t=r<uint64_t>(s);
-            if(!HeapHas(t)||!IsNone(t)) return false;
-            g_RT++;
-            return TrySlot(s);
           }
 
           static bool DirectSlots(int f,time_t dl){
@@ -376,7 +391,7 @@ jobs:
                 size_t lm=l&~(size_t)7;
                 for(size_t o=0;o+8<=lm;o+=8){
                   uint64_t v=*(uint64_t*)(b+o);
-                  if(v&0xF) continue;
+                  if(v&7) continue;
                   if(!HeapHas(v)||!IsNone(v)) continue;
                   if(TrySlot(a+o)){ free(b); return true; }
                 }
@@ -386,133 +401,86 @@ jobs:
             return false;
           }
 
-          static bool ScanSlots(int f,time_t dl){
-            const size_t CH=2<<20;
-            uint8_t *b=(uint8_t*)malloc(CH+64);
-            if(!b) return false;
-            buildOrder(f,0,0xFFFFFFFFULL);
-            for(int k=0;k<g_OrderN;k++){
-              int i=g_Order[k];
-              for(uint64_t a=gSegs[i].s;a+0x40<gSegs[i].e;a+=CH){
-                if(time(NULL)>dl){ free(b); return false; }
-                size_t l=(size_t)((gSegs[i].e-a)<CH?(gSegs[i].e-a):CH);
-                read_soft(a,b,l);
-                size_t lm=l&~(size_t)7;
-                for(size_t o=0;o+8<=lm;o+=8){
-                  uint64_t v=*(uint64_t*)(b+o);
-                  if(!hHas(v)) continue;
-                  if(TestSlot(a+o)){ free(b); return true; }
-                }
-              }
-            }
-            free(b);
-            return false;
-          }
-
-          static bool NamesByRuns(int f,int ms,time_t dl){
-            const size_t CH=2<<20;
-            uint8_t *b=(uint8_t*)malloc(CH+64);
-            if(!b) return false;
-            int st=0;
-            buildOrder(f,0,0xFFFFFFFFULL);
-            for(int k=0;k<g_OrderN;k++){
-              int i=g_Order[k];
-              for(uint64_t a=gSegs[i].s;a+0x40<gSegs[i].e;a+=CH){
-                if(time(NULL)>dl){ free(b); return false; }
-                size_t l=(size_t)((gSegs[i].e-a)<CH?(gSegs[i].e-a):CH);
-                if(l<0x40) break;
-                read_soft(a,b,l);
-                size_t lm=l&~(size_t)7;
-                for(size_t o=0;o+8<=lm;o+=8){
-                  uint64_t v=*(uint64_t*)(b+o);
-                  if(!(v&1)&&HeapHas(v)){
-                    st++;
-                    if(st>=ms&&st<=ms+18&&TestSlot(a+o)){ free(b); return true; }
-                  } else st=0;
-                }
-              }
-            }
-            free(b);
-            return false;
-          }
-
           static bool FindNames(void){
             time_t t0=time(NULL);
-            strcpy(g_Status,"GNames: sym");
+            strcpy(g_Status,"GNames");
             if(NamesFromSym()) return true;
-            g_An=g_Aw=g_RT=0;
-            strcpy(g_Status,"GNames: image");
-            if(DirectSlots(SK_IMAGE,t0+40)) return true;
-            strcpy(g_Status,"GNames: skan");
-            ScanAnchors(SK_IMAGE,t0+60);
-            if(g_An||g_Aw){
-              hBuild();
-              strcpy(g_Status,"GNames: sloty");
-              if(ScanSlots(SK_IMAGE,t0+80)) return true;
-            }
-            strcpy(g_Status,"GNames: heap");
-            ScanAnchors(SK_HEAP,t0+300);
-            if(g_An||g_Aw){
-              hBuild();
-              strcpy(g_Status,"GNames: heap sloty");
-              if(ScanSlots(-1,t0+440)) return true;
-            }
-            strcpy(g_Status,"GNames: direct");
-            if(DirectSlots(SK_HEAP,t0+560)) return true;
-            strcpy(g_Status,"GNames: runs");
-            if(NamesByRuns(SK_HEAP,24,t0+640)) return true;
-            return NamesByRuns(SK_IMAGE,8,t0+680);
-          }
-
-          static bool ObjOk(uint64_t o){
-            if(o<0x10000||(o&7)) return false;
-            uint64_t c=r<uint64_t>(o+0x10);
-            if(c<0x10000) return false;
-            const char *cn=NameEntry(r<int32_t>(c+0x18));
-            if(!cn||cn[0]<32||cn[0]>126) return false;
-            const char *on=NameEntry(r<int32_t>(o+0x18));
-            return on&&on[0]>=32&&on[0]<=126;
-          }
-
-          static bool ChunkOk(uint64_t ch,int32_t k){
-            if(k<0) return false;
-            uint64_t c=r<uint64_t>(ch+(uint64_t)k*8);
-            if(c<0x10000||(c&7)) return false;
-            for(int i=0;i<4;i++) if(ObjOk(r<uint64_t>(c+(uint64_t)i*0x10))) return true;
-            return false;
+            if(ScanSig(SK_IMAGE,t0+40)) return true;
+            if(ScanSig(SK_HEAP,t0+400)) return true;
+            if(DirectSlots(SK_IMAGE,t0+440)) return true;
+            return DirectSlots(SK_HEAP,t0+520);
           }
 
           static const int STRIDES[4]={0x10,0x18,0x20,0x28};
           static int strideScore(uint64_t c,int stride,int cnt){
             int ok=0;
-            for(int i=0;i<cnt;i++) if(ObjOk(r<uint64_t>(c+(uint64_t)i*stride))) ok++;
+            for(int i=0;i<cnt;i++) if(ObjShape(r<uint64_t>(c+(uint64_t)i*stride))) ok++;
             return ok;
           }
 
+          static int32_t countObjs(uint64_t chBase){
+            uint64_t c0=r<uint64_t>(chBase);
+            if(c0<0x10000) return 0;
+            int32_t last=-1, nulls=0;
+            for(int32_t i=0;i<0x10000&&nulls<512;i++){
+              uint64_t v=r<uint64_t>(c0+(uint64_t)i*gStride);
+              if(v>0x10000){ last=i; nulls=0; }
+              else nulls++;
+            }
+            return last+1;
+          }
+
+          static bool VerifyObjects(void){
+            g_VerOK=0; g_VerTot=0;
+            if(!gChunks||gNum<0x200||gNum>6000000) return false;
+            if(gStride!=0x10&&gStride!=0x18&&gStride!=0x20&&gStride!=0x28) return false;
+            int pre=gNum<16?gNum:16;
+            for(int i=0;i<pre;i++){
+              uint64_t o=obj_at(i);
+              if(!o||!ObjAt(o,i)) return false;
+            }
+            for(int k=0;k<160;k++){
+              int32_t i=(int32_t)((int64_t)k*(gNum-1)/160);
+              uint64_t o=obj_at(i);
+              if(!o) continue;
+              g_VerTot++;
+              if(ObjAt(o,i)) g_VerOK++;
+            }
+            return g_VerTot>=60&&g_VerOK*100>=g_VerTot*85;
+          }
+
           static bool TryObjects(uint64_t ch,int32_t ne,int32_t mc){
-            if(ch<0x10000||(ch&7)||ne<0x8000||ne>0x8000000||mc<2||mc>0x4000) return false;
+            if(ch<0x10000||(ch&7)||ne<0x200||ne>0x8000000||mc<1||mc>0x4000) return false;
             if((int64_t)mc*0x10000<(int64_t)ne) return false;
+            if((int64_t)mc>(int64_t)(ne>>16)+0x80) return false;
             uint64_t c0=r<uint64_t>(ch);
             if(c0<0x10000||(c0&7)) return false;
+            gChunks=(void**)ch; gNum=ne; gStride=0x10;
             int bs=0,bsc=-1;
             for(int s=0;s<4;s++){
-              int sc=strideScore(c0,STRIDES[s],48);
+              gStride=STRIDES[s];
+              int sc=strideScore(c0,STRIDES[s],16);
               if(sc>bsc){ bsc=sc; bs=STRIDES[s]; }
             }
-            if(bsc<16) return false;
-            uint64_t c1=r<uint64_t>(ch+8);
-            if(c1<0x10000||strideScore(c1,bs,16)<5) return false;
-            int32_t last=(ne-1)>>16;
-            if(last>1){
-              uint64_t cl=r<uint64_t>(ch+(uint64_t)last*8);
-              if(cl<0x10000||strideScore(cl,bs,4)<1) return false;
+            if(bsc>g_BestSc){ g_BestSc=bsc; g_BestCh=ch; g_BestSt=bs; }
+            if(bsc<10){ gChunks=0; return false; }
+            gStride=bs;
+            if(gNum<=0x10000){
+              int32_t real=countObjs(ch);
+              if(real>=0x200) gNum=real;
             }
-            gChunks=(void**)ch; gNum=ne; gStride=bs;
+            uint64_t c1=r<uint64_t>(ch+8);
+            if(c1<0x10000||strideScore(c1,bs,8)<3){ gChunks=0; return false; }
+            int pre=gNum<8?gNum:8;
+            for(int i=0;i<pre;i++){
+              uint64_t o=obj_at(i);
+              if(!o||!ObjAt(o,i)){ gChunks=0; return false; }
+            }
+            if(!VerifyObjects()){ gChunks=0; return false; }
             return true;
           }
 
-          /* FIX: poprawne pola FUObjectArray: Objects 0x10, Num 0x1C, MaxChunks 0x20 */
-          static const int OBJ_CB[4][3]={{0x10,0x1C,0x20},{0x10,0x1C,0x24},{0x18,0x1C,0x20},{0x10,0x24,0x20}};
+          static const int OBJ_CB[4][3]={{0x10,0x1C,0x18},{0x10,0x1C,0x1C},{0x18,0x1C,0x18},{0x10,0x24,0x18}};
           static int g_ObjLayout=0;
 
           static bool TryLayout(int L){
@@ -522,11 +490,6 @@ jobs:
             return TryObjects(r<uint64_t>(a+OBJ_CB[L][0]),r<int32_t>(a+OBJ_CB[L][1]),r<int32_t>(a+OBJ_CB[L][2]));
           }
 
-          static uint64_t obj_at(int32_t i){
-            if(!gChunks||i<0||i>=gNum) return 0;
-            uint64_t c=r<uint64_t>((uint64_t)gChunks+(i>>16)*8);
-            return c<0x10000?0:r<uint64_t>(c+(uint64_t)(i&0xFFFF)*gStride);
-          }
           static const char *cls_name(uint64_t o){
             if(!o) return nullptr;
             uint64_t c=r<uint64_t>(o+0x10);
@@ -567,69 +530,65 @@ jobs:
             free(buf);
           }
 
-          static int quickHits(void){
-            int h=0;
-            scanObjs([&](uint64_t o){
-              const char *c=cls_name(o);
-              if(!c) return;
-              if(strstr(c,"World")||strstr(c,"GameInstance")||strstr(c,"PlayerController")||strstr(c,"Level")||strstr(c,"Class")) h++;
-            },60000,time(NULL)+8);
-            return h;
-          }
-
-          /* FIX: awaryjnie bierzemy najlepszy uklad zamiast wielominutowego skanu */
           static bool ObjectsFromSym(void){
-            int bestL=-1, bestH=-1;
-            void **bc=nullptr; int32_t bn=0; int bs=0x10;
             for(int t=0;t<4;t++){
               int L=(g_ObjLayout+t)&3;
               if(!TryLayout(L)) continue;
-              int h=quickHits();
-              ezlog("layout %d n=%d stride=0x%X hits=%d",L,gNum,gStride,h);
-              if(h>=3){ g_ObjLayout=L; return true; }
-              if(h>bestH){ bestH=h; bestL=L; bc=gChunks; bn=gNum; bs=gStride; }
-              gChunks=0; gStride=0x10;
-            }
-            if(bestL>=0&&bestH>=1){
-              gChunks=bc; gNum=bn; gStride=bs; g_ObjLayout=bestL;
-              ezlog("layout awaryjny %d hits=%d",bestL,bestH);
+              g_ObjLayout=L;
+              ezlog("layout %d ok n=%d stride=0x%X ver=%d/%d",L,gNum,gStride,g_VerOK,g_VerTot);
               return true;
             }
             return false;
+          }
+
+          static void dumpBest(void){
+            if(!g_BestCh) return;
+            uint64_t c0=r<uint64_t>(g_BestCh);
+            ezlog("BEST ch=%p score=%d stride=0x%X",(void*)g_BestCh,g_BestSc,g_BestSt);
+            for(int i=0;i<8;i++){
+              uint64_t o=r<uint64_t>(c0+(uint64_t)i*0x10);
+              ezlog("  b[%d]=%p idx=%d cls=%p",i,(void*)o,o?r<int32_t>(o+0x0C):-1,(void*)(o?r<uint64_t>(o+0x10):0));
+            }
+            g_BestSc=0; g_BestCh=0;
           }
 
           static bool FindObjectsGlobal(time_t dl){
             const size_t CH=2<<20;
             uint8_t *b=(uint8_t*)malloc(CH+64);
             if(!b) return false;
-            size_t done=0;
-            for(int p=0;p<2;p++){
+            int passes=g_ImgDone?2:1;
+            for(int p=0;p<passes;p++){
               buildOrder(p?SK_HEAP:SK_IMAGE,0,0xFFFFFFFFULL);
               for(int k=0;k<g_OrderN;k++){
                 int i=g_Order[k];
                 for(uint64_t a=gSegs[i].s;a+0x40<gSegs[i].e;a+=CH){
-                  if(time(NULL)>dl){ free(b); return false; }
+                  if(time(NULL)>dl){ dumpBest(); free(b); return false; }
                   size_t l=(size_t)((gSegs[i].e-a)<CH?(gSegs[i].e-a):CH);
                   if(l<0x40) break;
-                  done+=l;
-                  if((done&0x7FFFFF)<CH){
-                    char st[64];
-                    snprintf(st,sizeof(st),"skan obiektow %zu MB",done>>20);
-                    strcpy(g_Status,st);
-                  }
                   read_soft(a,b,l);
                   size_t lm=l&~(size_t)7;
                   for(size_t o=0;o+0x30<=lm;o+=8){
                     uint64_t ch=*(uint64_t*)(b+o);
-                    if(ch<0x10000||(ch&7)||!ChunkOk(ch,0)) continue;
-                    g_ObjTries++;
-                    static const int pr[3][2]={{0x10,0x14},{0x20,0x24},{8,0x0C}};
-                    for(int q=0;q<3;q++)
-                      if(TryObjects(ch,*(int32_t*)(b+o+pr[q][1]),*(int32_t*)(b+o+pr[q][0]))){ free(b); return true; }
+                    if(ch<0x10000||(ch&7)) continue;
+                    static const int pr[3][2]={{8,0x0C},{0x10,0x14},{0x20,0x24}};
+                    for(int q=0;q<3;q++){
+                      int32_t ne=*(int32_t*)(b+o+pr[q][1]), mc=*(int32_t*)(b+o+pr[q][0]);
+                      if(ne<0x200||mc<1) continue;
+                      if((int64_t)mc*0x10000<(int64_t)ne) continue;
+                      uint64_t c0=r<uint64_t>(ch);
+                      if(c0<0x10000||(c0&0x3F)||!HeapHas(c0)) continue;
+                      if(r<int32_t>(c0+0x0C)!=0) continue;
+                      uint64_t cl0=r<uint64_t>(c0+0x10);
+                      if(cl0<0x10000||(cl0&7)||!HeapHas(cl0)) continue;
+                      g_ObjTries++;
+                      if(TryObjects(ch,ne,mc)){ free(b); return true; }
+                    }
                   }
                 }
               }
             }
+            g_ImgDone=true;
+            dumpBest();
             free(b);
             return false;
           }
@@ -642,61 +601,111 @@ jobs:
             for(int k=0;k<g_OrderN;k++){
               int i=g_Order[k];
               for(uint64_t a=gSegs[i].s;a+PG+0x20<gSegs[i].e;a+=PG){
-                if(time(NULL)>dl){ free(b); return false; }
+                if(time(NULL)>dl){ dumpBest(); free(b); return false; }
                 if(!mem_read(a,b,PG)) continue;
                 for(size_t o=0;o+16<=PG;o+=8){
                   uint64_t q=*(uint64_t*)(b+o);
                   if(q&0xFFF||!HeapHas(q)) continue;
                   uint64_t s=a+o;
-                  if(!ChunkOk(s,0)||!ChunkOk(s,1)) continue;
                   uint64_t c0=r<uint64_t>(s);
+                  if(c0<0x10000||(c0&7)) continue;
+                  gChunks=(void**)s; gNum=0x10000; gStride=0x10;
                   int bs=0,bsc=-1;
                   for(int t=0;t<4;t++){
-                    int sc=strideScore(c0,STRIDES[t],32);
+                    gStride=STRIDES[t];
+                    int sc=strideScore(c0,STRIDES[t],24);
                     if(sc>bsc){ bsc=sc; bs=STRIDES[t]; }
                   }
-                  if(bsc<12) continue;
-                  uint64_t c1=r<uint64_t>(s+8);
-                  if(c1<0x10000||strideScore(c1,bs,16)<5) continue;
-                  int32_t n=0;
-                  for(int c=0;c<0x4000;c++){ if(!ChunkOk(s,c)) break; n=c+1; }
-                  if(n<2) continue;
-                  gChunks=(void**)s;
-                  gNum=n*0x10000;
+                  if(bsc>g_BestSc){ g_BestSc=bsc; g_BestCh=s; g_BestSt=bs; }
+                  if(bsc<10){ gChunks=0; continue; }
                   gStride=bs;
+                  int32_t real=countObjs(s);
+                  if(real<0x200){ gChunks=0; continue; }
+                  gNum=real;
+                  if(!VerifyObjects()){ gChunks=0; continue; }
                   free(b);
                   return true;
                 }
               }
             }
+            dumpBest();
             free(b);
             return false;
           }
 
+          static uint64_t imgBase(void){ return (uint64_t)_dyld_get_image_header(0); }
+
+          static void saveGo(void){
+            if(!gChunks) return;
+            NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+            [d setObject:@((long long)((uint64_t)gChunks-imgBase())) forKey:@"ez.go"];
+            [d synchronize];
+            ezlog("anchor go saved");
+          }
+          static void saveGn(void){
+            if(!gNames) return;
+            NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+            [d setObject:@((long long)((uint64_t)gNames-imgBase())) forKey:@"ez.gn"];
+            [d synchronize];
+            ezlog("anchor gn saved");
+          }
+
+          static bool loadAnchor(void){
+            NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+            NSNumber *go=[d objectForKey:@"ez.go"];
+            if(!go) return false;
+            uint64_t base=imgBase();
+            uint64_t ch=base+(uint64_t)go.longLongValue;
+            if(ch<0x10000) return false;
+            int32_t ne=r<int32_t>(ch+0x0C), mc=r<int32_t>(ch+0x08);
+            if(ne<0x100||mc<1) return false;
+            if(!TryObjects(ch,ne,mc)) return false;
+            NSNumber *gn=[d objectForKey:@"ez.gn"];
+            if(gn){
+              uint64_t nm=base+(uint64_t)gn.longLongValue;
+              if(nm>0x10000&&TrySlot(nm)) return true;
+            }
+            ezlog("anchor cache: obiekty OK, nazwy brak");
+            return true;
+          }
+
+          static void dropAnchor(void){
+            NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+            [d removeObjectForKey:@"ez.go"];
+            [d removeObjectForKey:@"ez.gn"];
+            [d synchronize];
+          }
+
           static bool sdk_init(void){
-            if(gChunks&&gNames) return true;
+            if(gChunks){
+              if(VerifyObjects()){
+                if(gNames) return true;
+              } else {
+                ezlog("objects revalidate FAIL n=%d ver=%d/%d",gNum,g_VerOK,g_VerTot);
+                gChunks=0; gNum=0; gStride=0x10;
+              }
+            }
             g_ReadFails=0;
+            if(!gChunks&&!gNames) loadAnchor();
+            if(!gChunks){
+              strcpy(g_Status,"GObjects");
+              if(!ObjectsFromSym()){
+                if(!FindObjectsGlobal(time(NULL)+120)){
+                  gChunks=0; gStride=0x10;
+                  if(!FindObjectsChunks(time(NULL)+240)){ gChunks=0; gStride=0x10; ezlog("objects FAIL t=%d",g_ObjTries); return false; }
+                }
+              }
+              if(!gChunks||!VerifyObjects()){ gChunks=0; gNum=0; gStride=0x10; ezlog("objects FAIL ver"); return false; }
+              ezlog("objects OK n=%d stride=0x%X ver=%d/%d",gNum,gStride,g_VerOK,g_VerTot);
+              saveGo();
+            }
             if(!gNames){
               if(!FindNames()){
-                ezlog("names FAIL r=%d segs=%d heap=%d a=%d/%d t=%d",g_ReadFails,gSegCount,g_HeapCount,g_An,g_Aw,g_RT);
+                ezlog("names FAIL r=%d",g_ReadFails);
                 return false;
               }
               ezlog("names OK");
-            }
-            strcpy(g_Status,"GObjects: uklad");
-            if(!gChunks&&!ObjectsFromSym()){
-              if(!FindObjectsGlobal(time(NULL)+100)||quickHits()<2){
-                gChunks=0; gStride=0x10;
-                if(!FindObjectsChunks(time(NULL)+200)||quickHits()<2){ gChunks=0; gStride=0x10; ezlog("objects FAIL t=%d",g_ObjTries); return false; }
-              }
-            }
-            ezlog("objects OK n=%d stride=0x%X",gNum,gStride);
-            int lim=obj_limit()>20?20:obj_limit();
-            for(int i=0;i<lim;i++){
-              uint64_t o=obj_at(i);
-              const char *nm=o?NameEntry(r<int32_t>(o+0x18)):nullptr;
-              const char *cn=o?cls_name(o):nullptr;
-              ezlog("obj[%d] %p %s : %s",i,(void*)o,nm?nm:"-",cn?cn:"-");
+              saveGn();
             }
             return true;
           }
@@ -750,12 +759,17 @@ jobs:
             return -1;
           }
 
-          static int32_t off_LPC=-1, off_GILP=-1, off_WGI=-1, off_WGS=-1, off_GSPS=-1, off_PSP=-1, off_PSN=-1, off_PCP=-1, off_CAMM=-1, off_CAM=-1, off_ROT=-1, off_ROOT=-1, off_LOC=-1;
-          static uint64_t g_World=0, g_PC=0, g_Pawn=0, g_Target=0;
+          static int32_t off_LPC=-1, off_GILP=-1, off_WGI=-1, off_WGS=-1, off_GSPS=-1, off_PSP=-1, off_PSN=-1, off_PCP=-1, off_PCPS=-1, off_CAMM=-1, off_CAM=-1, off_ROT=-1, off_ROOT=-1, off_LOC=-1;
+          static uint64_t g_World=0, g_GS=0, g_PC=0, g_Pawn=0, g_Target=0;
           static FVector g_CL;
           static FRotator g_CR;
           static float g_FOV=90;
 
+          static bool GSAlive(void){
+            if(!g_GS||(g_GS&7)) return false;
+            const char *c=cls_name(g_GS);
+            return c&&strstr(c,"GameState");
+          }
           static bool WorldAlive(void){
             if(!g_World||(g_World&7)) return false;
             const char *c=cls_name(g_World);
@@ -765,12 +779,10 @@ jobs:
           static void Drop(void){ g_PC=0; g_Pawn=0; g_Target=0; }
 
           static void resetOffsets(void){
-            off_LPC=off_GILP=off_WGI=off_WGS=off_GSPS=off_PSP=off_PSN=off_PCP=off_CAMM=off_CAM=off_ROT=off_ROOT=off_LOC=-1;
-            g_World=0; g_PC=0; g_Pawn=0; g_Target=0;
+            off_LPC=off_GILP=off_WGI=off_WGS=off_GSPS=off_PSP=off_PSN=off_PCP=off_PCPS=off_CAMM=off_CAM=off_ROT=off_ROOT=off_LOC=-1;
+            g_World=0; g_GS=0; g_PC=0; g_Pawn=0; g_Target=0;
             g_Ready=false;
           }
-
-          static uint64_t GS(void){ return (g_World&&off_WGS>=0)?r<uint64_t>(g_World+off_WGS):0; }
 
           static FVector PLoc(uint64_t p){
             if(!p||off_ROOT<0||off_LOC<0) return FVector();
@@ -779,29 +791,33 @@ jobs:
           }
 
           static uint64_t WorldFromOuter(uint64_t o){
-            for(int i=0;i<4&&o>0x10000;i++){
+            for(int i=0;i<5&&o>0x10000;i++){
               o=r<uint64_t>(o+0x20);
               if(o<0x10000) return 0;
               const char *c=cls_name(o);
-              if(c&&strstr(c,"World")) return o;
+              if(c&&strstr(c,"World")&&!strstr(c,"Settings")&&!strstr(c,"Subsystem")&&!strstr(c,"Data")) return o;
             }
             return 0;
           }
 
-          struct Idx { uint64_t gi[6]; int gin; uint64_t lp[16]; int lpn; uint64_t pc[32]; int pcn; uint64_t wo[12]; int won; };
+          struct Idx { uint64_t gi[6]; int gin; uint64_t lp[16]; int lpn; uint64_t pc[32]; int pcn; uint64_t gs[16]; int gsn; uint64_t ps[64]; int psn; uint64_t wo[8]; int won; };
           static Idx g_Idx;
           static void buildIndex(void){
             memset(&g_Idx,0,sizeof(g_Idx));
+            g_IdxTime=time(NULL);
             if(!gChunks) return;
             scanObjs([](uint64_t o){
               const char *c=cls_name(o);
-              if(!c) return;
-              if(g_Idx.gin<6&&(strstr(c,"GameInstance")||(strstr(c,"Instance")&&!strstr(c,"Module")&&!strstr(c,"Subsystem")))&&!is_cdo(o)) g_Idx.gi[g_Idx.gin++]=o;
-              else if(g_Idx.lpn<16&&strstr(c,"LocalPlayer")&&!strstr(c,"Settings")&&!is_cdo(o)) g_Idx.lp[g_Idx.lpn++]=o;
-              else if(g_Idx.pcn<32&&strstr(c,"PlayerController")&&!is_cdo(o)) g_Idx.pc[g_Idx.pcn++]=o;
-              else if(g_Idx.won<12&&strstr(c,"World")&&!is_cdo(o)) g_Idx.wo[g_Idx.won++]=o;
-            },3000000,time(NULL)+20);
-            ezlog("idx gi=%d lp=%d pc=%d w=%d",g_Idx.gin,g_Idx.lpn,g_Idx.pcn,g_Idx.won);
+              if(!c||is_cdo(o)) return;
+              if(g_Idx.gin<6&&(strstr(c,"GameInstance")||(strstr(c,"Instance")&&!strstr(c,"Module")&&!strstr(c,"Subsystem")))){ g_Idx.gi[g_Idx.gin++]=o; return; }
+              if(g_Idx.lpn<16&&strstr(c,"LocalPlayer")&&!strstr(c,"Settings")){ g_Idx.lp[g_Idx.lpn++]=o; return; }
+              if(g_Idx.pcn<32&&strstr(c,"PlayerController")){ g_Idx.pc[g_Idx.pcn++]=o; return; }
+              if(g_Idx.gsn<16&&strstr(c,"GameState")){ g_Idx.gs[g_Idx.gsn++]=o; return; }
+              if(g_Idx.psn<64&&strstr(c,"PlayerState")){ g_Idx.ps[g_Idx.psn++]=o; return; }
+              if(g_Idx.won<8&&strstr(c,"World")&&!strstr(c,"Settings")&&!strstr(c,"Subsystem")&&!strstr(c,"Data")){ g_Idx.wo[g_Idx.won++]=o; return; }
+            },3000000,time(NULL)+45);
+            ezlog("idx gi=%d lp=%d pc=%d gs=%d ps=%d w=%d",g_Idx.gin,g_Idx.lpn,g_Idx.pcn,g_Idx.gsn,g_Idx.psn,g_Idx.won);
+            snprintf(g_Info,sizeof(g_Info),"pc=%d ps=%d gs=%d",g_Idx.pcn,g_Idx.psn,g_Idx.gsn);
           }
 
           static bool PCFromLP(uint64_t lp){
@@ -813,21 +829,15 @@ jobs:
             return false;
           }
 
-          static int count_cls(const char *s){
-            int c=0;
-            scanObjs([&](uint64_t o){ if(c<400&&cls_has(o,s)) c++; },250000,time(NULL)+5);
-            return c;
-          }
-
           static void pickPC(void){
             for(int i=0;i<g_Idx.lpn&&!g_PC;i++) PCFromLP(g_Idx.lp[i]);
             if(g_PC) return;
 
             for(int i=0;i<g_Idx.won&&!g_PC;i++){
-              uint64_t w=g_Idx.wo[i];
-              if(off_WGI<0) off_WGI=find_ptr(w,0x1000,"GameInstance");
+              uint64_t wo=g_Idx.wo[i];
+              if(off_WGI<0) off_WGI=find_ptr(wo,0x1000,"GameInstance");
               if(off_WGI<0) continue;
-              uint64_t gi=r<uint64_t>(w+off_WGI);
+              uint64_t gi=r<uint64_t>(wo+off_WGI);
               if(gi<0x10000) continue;
               int32_t o=find_tarr(gi,0x600,"LocalPlayer");
               if(o<0) continue;
@@ -836,26 +846,58 @@ jobs:
             }
             if(g_PC) return;
 
-            uint64_t withLP=0, withCam=0;
+            uint64_t withLP=0, withCam=0, withPS=0;
             for(int i=0;i<g_Idx.pcn;i++){
               uint64_t o=g_Idx.pc[i];
+              if(!withPS&&find_ptr(o,0x1000,"PlayerState")>=0) withPS=o;
               if(!withLP&&find_ptr(o,0x1000,"LocalPlayer")>=0) withLP=o;
               if(!withCam&&find_ptr(o,0x1000,"PlayerCameraManager")>=0) withCam=o;
             }
             if(withLP) g_PC=withLP;
+            else if(withPS) g_PC=withPS;
             else if(withCam) g_PC=withCam;
             else if(g_Idx.pcn) g_PC=g_Idx.pc[0];
           }
 
-          static void pickWorld(void){
-            for(int i=0;i<g_Idx.won&&!g_World;i++){
-              uint64_t o=g_Idx.wo[i];
-              int32_t f=find_ptr(o,0x1000,"GameState");
-              if(f>=0){ off_WGS=f; g_World=o; }
+          static uint64_t anyPS(void){
+            if(off_PCPS>=0&&g_PC){
+              uint64_t p=r<uint64_t>(g_PC+off_PCPS);
+              if(p>0x10000&&cls_has(p,"PlayerState")) return p;
             }
+            if(g_GS&&off_GSPS>=0){
+              uint64_t d=r<uint64_t>(g_GS+off_GSPS);
+              if(d>0x10000){
+                uint64_t p=r<uint64_t>(d);
+                if(p>0x10000&&cls_has(p,"PlayerState")) return p;
+              }
+            }
+            for(int i=0;i<g_Idx.psn;i++) if(g_Idx.ps[i]>0x10000) return g_Idx.ps[i];
+            return 0;
           }
 
-          #define FAIL(m) do { strcpy(g_Status,m); ezlog("fail %s",m); g_Resolving=false; return; } while(0)
+          static void pickGS(void){
+            if(g_GS) return;
+            uint64_t myPS=0;
+            if(off_PCPS>=0&&g_PC){ uint64_t p=r<uint64_t>(g_PC+off_PCPS); if(p>0x10000) myPS=p; }
+            uint64_t bestO=0; int32_t bestF=-1;
+            for(int i=0;i<g_Idx.gsn;i++){
+              uint64_t o=g_Idx.gs[i];
+              if(o<0x10000) continue;
+              int32_t f=find_tarr(o,0x1000,"PlayerState");
+              if(f<0) continue;
+              if(!bestO){ bestO=o; bestF=f; }
+              if(myPS>0x10000){
+                uint64_t d=r<uint64_t>(o+f);
+                int32_t n=r<int32_t>(o+f+8);
+                if(d>0x10000&&n>0&&n<=256){
+                  for(int k=0;k<n;k++) if(r<uint64_t>(d+(uint64_t)k*8)==myPS){ g_GS=o; off_GSPS=f; return; }
+                }
+              }
+            }
+            if(bestO){ g_GS=bestO; off_GSPS=bestF; }
+          }
+
+          #define FAIL(m) do { strcpy(g_Status,m); snprintf(g_LastErr,sizeof(g_LastErr),"%s",m); ezlog("fail %s",m); g_Resolving=false; return; } while(0)
 
           static void resolve(void){
             if(g_Resolving) return;
@@ -868,63 +910,80 @@ jobs:
             }
             ezlog("--- start f%d num=%d stride=0x%X",g_Fails,gNum,gStride);
             strcpy(g_Status,"pamiec");
-            if(!mem_init()){ g_Fails++; FAIL("mem fail"); }
-            if(!sdk_init()){ g_Fails++; g_ObjLayout=(g_ObjLayout+1)&3; g_Resolving=false; return; }
-            if(g_World&&!WorldAlive()){ g_World=0; g_Ready=false; Drop(); }
+            if(!mem_init()){ g_Fails++; FAIL("brak dostepu do pamieci"); }
+            if(!sdk_init()){ g_Fails++; g_Resolving=false; return; }
+
+            if(g_Ready&&time(NULL)-g_IdxTime>60) buildIndex();
+            if(g_Idx.pcn==0&&g_Idx.lpn==0&&g_Idx.gsn==0&&g_Idx.psn==0){
+              strcpy(g_Status,"indeks");
+              buildIndex();
+              if(g_Idx.pcn==0&&g_Idx.lpn==0){
+                g_Fails++;
+                gChunks=0; gNum=0; gStride=0x10;
+                FAIL("zly indeks obiektow");
+              }
+            }
 
             if(!g_PC||!cls_has(g_PC,"PlayerController")){
               g_PC=0;
-              strcpy(g_Status,"indeks obiektow");
-              buildIndex();
               strcpy(g_Status,"szukam gracza");
               pickPC();
             }
-            if(!g_PC&&!g_World) pickWorld();
             if(!g_PC){
               g_Fails++;
               char dg[96];
-              snprintf(dg,sizeof(dg),"brak PC lp=%d pc=%d gi=%d w=%d",
-                       g_Idx.lpn,g_Idx.pcn,g_Idx.gin,g_Idx.won);
-              if(g_Idx.gin==0&&g_Idx.won==0){
-                g_ObjLayout=(g_ObjLayout+1)&3;
-                FAIL("zly indeks obiektow");
-              }
+              snprintf(dg,sizeof(dg),"brak PlayerController (pc=%d)",g_Idx.pcn);
               FAIL(dg);
             }
 
-            if(!g_World){
-              strcpy(g_Status,"world");
-              g_World=WorldFromOuter(g_PC);
-              if(!g_World) pickWorld();
-            }
-            if(!g_World){ g_Fails++; FAIL("world fail"); }
+            if(off_PCPS<0) off_PCPS=find_ptr(g_PC,0x1000,"PlayerState");
+            if(off_PSP<0){ uint64_t ps=anyPS(); if(ps) off_PSP=find_ptr(ps,0x1000,"Pawn"); }
+            if(off_PSN<0){ uint64_t ps=anyPS(); if(ps) off_PSN=find_str(ps,0x800); }
 
+            strcpy(g_Status,"pawn");
             if(off_PCP<0) off_PCP=find_ptr(g_PC,0x1000,"Pawn");
-            if(off_PCP<0){ g_Fails++; FAIL("pawnoff"); }
             g_Pawn=0;
-            uint64_t cd=r<uint64_t>(g_PC+off_PCP);
-            if(cd>0x10000&&!(cd&7)&&cls_has(cd,"Pawn")) g_Pawn=cd;
+            if(off_PCP>=0){
+              uint64_t c=r<uint64_t>(g_PC+off_PCP);
+              if(c>0x10000&&!(c&7)&&cls_has(c,"Pawn")) g_Pawn=c;
+            }
+            if(!g_Pawn&&off_PCPS>=0&&off_PSP>=0){
+              uint64_t ps=r<uint64_t>(g_PC+off_PCPS);
+              if(ps>0x10000){
+                uint64_t c=r<uint64_t>(ps+off_PSP);
+                if(c>0x10000&&!(c&7)&&cls_has(c,"Pawn")) g_Pawn=c;
+              }
+            }
 
+            strcpy(g_Status,"lista graczy");
+            if(!g_GS) pickGS();
+            if(!g_World&&g_GS) g_World=WorldFromOuter(g_GS);
+            if(g_World&&off_WGS<0) off_WGS=find_ptr(g_World,0x1000,"GameState");
+
+            strcpy(g_Status,"kamera");
             if(off_CAMM<0) off_CAMM=find_ptr(g_PC,0x1000,"PlayerCameraManager");
-            if(off_CAMM<0){ g_Fails++; FAIL("cammgr"); }
+            if(off_CAMM<0){ g_Fails++; FAIL("brak PlayerCameraManager"); }
             uint64_t mg=r<uint64_t>(g_PC+off_CAMM);
-            if(mg<0x10000){ g_Fails++; FAIL("camnull"); }
+            if(mg<0x10000){ g_Fails++; FAIL("pusty PlayerCameraManager"); }
 
             if(off_CAM<0){
-              for(uint32_t o=0;o<0x400;o+=4){
+              for(uint32_t o=0;o<0x300;o+=4){
                 float f=r<float>(mg+o+0x28);
                 if(f<40||f>130) continue;
                 FVector l=r<FVector>(mg+o+0x10);
                 if(!l.ok()) continue;
                 float p=r<float>(mg+o+0x1C), y=r<float>(mg+o+0x20);
                 if(p<-90||p>90||y<-180||y>180) continue;
+                usleep(20000);
+                float f2=r<float>(mg+o+0x28);
+                if(fabsf(f2-f)>1.5f) continue;
                 off_CAM=(int32_t)o;
                 break;
               }
             }
-            if(off_CAM<0){ g_Fails++; FAIL("cam"); }
+            if(off_CAM<0){ g_Fails++; FAIL("nie znaleziono POV kamery"); }
             FVector cam=r<FVector>(mg+off_CAM+0x10);
-            if(!cam.ok()){ g_Fails++; FAIL("cambad"); }
+            if(!cam.ok()){ g_Fails++; FAIL("kamera ma zle dane"); }
 
             if(g_Pawn&&off_LOC<0){
               if(off_ROOT<0) off_ROOT=find_ptr(g_Pawn,0x800,"SceneComponent");
@@ -936,7 +995,7 @@ jobs:
                     FVector v=r<FVector>(rt+o);
                     if(!v.ok()) continue;
                     float d=(v-cam).len();
-                    if(d<500&&d<bd){ bd=d; bo=(int32_t)o; }
+                    if(d<300&&d<bd){ bd=d; bo=(int32_t)o; }
                   }
                   off_LOC=bo;
                 }
@@ -944,10 +1003,10 @@ jobs:
             }
             if(g_Pawn&&off_LOC>=0){
               FVector pl=PLoc(g_Pawn);
-              if(!pl.ok()||(pl-cam).len()>1500){
+              if(!pl.ok()||(pl-cam).len()>400){
                 off_CAM=-1; off_LOC=-1;
                 g_Fails++;
-                FAIL("cam daleko");
+                FAIL("kamera daleko od gracza");
               }
             }
 
@@ -958,34 +1017,17 @@ jobs:
                 if(fabsf(p-cr.pitch)<4&&fabsf(y-cr.yaw)<4){ off_ROT=(int32_t)o; break; }
               }
             }
-            if(off_ROT<0){ g_Fails++; FAIL("rot"); }
+            if(off_ROT<0){ g_Fails++; FAIL("nie znaleziono ControlRotation"); }
 
-            if(off_WGS<0) off_WGS=find_ptr(g_World,0x1000,"GameState");
-            if(off_WGS<0){ g_Fails++; FAIL("gs"); }
-            uint64_t gs=r<uint64_t>(g_World+off_WGS);
-            if(gs<0x10000){ g_Fails++; FAIL("gsnull"); }
-
-            if(off_GSPS<0) off_GSPS=find_tarr(gs,0x1000,"PlayerState");
-            if(off_GSPS<0){ g_Fails++; FAIL("psarr"); }
-
-            if(off_PSP<0){
-              uint64_t ps=tfirst(gs,off_GSPS,"PlayerState");
-              if(ps) off_PSP=find_ptr(ps,0x1000,"Pawn");
-            }
-            if(off_PSP<0){ g_Fails++; FAIL("pspawn"); }
-
-            if(off_PSN<0){
-              uint64_t ps=tfirst(gs,off_GSPS,"PlayerState");
-              if(ps) off_PSN=find_str(ps,0x800);
-            }
-
-            ezlog("off LPC=%d pcp=%d cam=%d rot=%d gs=%d ps=%d psp=%d psn=%d root=%d loc=%d",
-                  off_LPC,off_PCP,off_CAM,off_ROT,off_WGS,off_GSPS,off_PSP,off_PSN,off_ROOT,off_LOC);
-            if(!g_Pawn){ g_Ready=true; g_Fails=0; FAIL("czekam na pawna"); }
-            strcpy(g_Status,"OK");
+            ezlog("off LPC=%d pcp=%d pcps=%d cam=%d rot=%d gsarr=%d psp=%d psn=%d root=%d loc=%d",
+                  off_LPC,off_PCP,off_PCPS,off_CAM,off_ROT,off_GSPS,off_PSP,off_PSN,off_ROOT,off_LOC);
             g_Ready=true;
             g_Fails=0;
             g_Resolving=false;
+            g_LastErr[0]=0;
+            if(!g_Pawn) strcpy(g_Status,"OK - czekam na pawna");
+            else if(!g_GS&&g_Idx.psn==0) strcpy(g_Status,"OK - brak listy graczy");
+            else strcpy(g_Status,"OK");
             ezlog("--- OK");
           }
 
@@ -1003,18 +1045,27 @@ jobs:
           }
           - (void)drawRect:(CGRect)rc{
             CGContextRef c=UIGraphicsGetCurrentContext();
+            float cx=g_Bounds.size.width*0.5f;
             for(int i=0;i<g_EntN;i++){
               Ent *e=&g_Ents[i];
               UIColor *co=e->d<150?UIColor.greenColor:(e->d<300?UIColor.yellowColor:UIColor.redColor);
+              if(g_Cfg.line){
+                CGContextSetStrokeColorWithColor(c,[co colorWithAlphaComponent:0.45f].CGColor);
+                CGContextSetLineWidth(c,1.0f);
+                CGContextMoveToPoint(c,cx,g_Bounds.size.height);
+                CGContextAddLineToPoint(c,(e->x1+e->x2)*0.5f,e->y2);
+                CGContextStrokePath(c);
+              }
               if(g_Cfg.box){
                 CGContextSetStrokeColorWithColor(c,co.CGColor);
-                CGContextSetLineWidth(c,1.2f);
+                CGContextSetLineWidth(c,1.4f);
                 CGContextStrokeRect(c,CGRectMake(e->x1,e->y1,e->x2-e->x1,e->y2-e->y1));
               }
-              if(g_Cfg.name&&e->lb[0])
+              if(g_Cfg.name&&e->lb[0]){
                 [[NSString stringWithUTF8String:e->lb] drawAtPoint:CGPointMake(e->x1,e->y1-14)
                                                       withAttributes:@{NSFontAttributeName:[UIFont boldSystemFontOfSize:10],
                                                                        NSForegroundColorAttributeName:co}];
+              }
             }
           }
           @end
@@ -1023,13 +1074,23 @@ jobs:
 
           static void Collect(uint64_t *out,uint64_t *st,int *n){
             *n=0;
-            uint64_t gs=GS();
-            if(!gs||off_GSPS<0||off_PSP<0) return;
-            uint64_t d=r<uint64_t>(gs+off_GSPS);
-            int32_t num=r<int32_t>(gs+off_GSPS+8);
-            if(d<0x10000||num<1||num>256) return;
-            for(int i=0;i<num&&*n<256;i++){
-              uint64_t ps=r<uint64_t>(d+i*8);
+            if(off_PSP<0) return;
+            if(g_GS&&off_GSPS>=0){
+              uint64_t d=r<uint64_t>(g_GS+off_GSPS);
+              int32_t num=r<int32_t>(g_GS+off_GSPS+8), mx=r<int32_t>(g_GS+off_GSPS+0xC);
+              if(d>0x10000&&num>0&&num<=256&&mx>=num&&mx<0x10000){
+                for(int i=0;i<num&&*n<256;i++){
+                  uint64_t ps=r<uint64_t>(d+(uint64_t)i*8);
+                  if(ps<0x10000) continue;
+                  uint64_t pw=r<uint64_t>(ps+off_PSP);
+                  if(!ValidPawn(pw,g_Pawn)) continue;
+                  st[*n]=ps; out[(*n)++]=pw;
+                }
+                if(*n) return;
+              }
+            }
+            for(int i=0;i<g_Idx.psn&&*n<256;i++){
+              uint64_t ps=g_Idx.ps[i];
               if(ps<0x10000) continue;
               uint64_t pw=r<uint64_t>(ps+off_PSP);
               if(!ValidPawn(pw,g_Pawn)) continue;
@@ -1093,7 +1154,8 @@ jobs:
           static void Tick(void){
             g_EntN=0;
             if(!g_Ready||!g_PC) return;
-            if(!WorldAlive()){ g_Ready=false; g_World=0; Drop(); return; }
+            if(g_GS&&!GSAlive()){ g_GS=0; off_GSPS=-1; }
+            if(g_World&&!WorldAlive()){ g_World=0; off_WGS=-1; }
             if(off_PCP>=0){
               uint64_t c=r<uint64_t>(g_PC+off_PCP);
               g_Pawn=(c>0x10000&&!(c&7)&&cls_has(c,"Pawn"))?c:0;
@@ -1102,9 +1164,14 @@ jobs:
             int n=0;
             Collect(ls,st,&n);
 
-            bool hc=Cam();
-            FVector rf=hc?g_CL:PLoc(g_Pawn);
-            if(!rf.ok()) return;
+            if(!Cam()){
+              if(!g_Pawn||off_ROT<0) return;
+              FVector l=PLoc(g_Pawn);
+              if(!l.ok()) return;
+              g_CL=FVector(l.x,l.y,l.z+65);
+              g_CR=r<FRotator>(g_PC+off_ROT);
+              g_FOV=80;
+            }
 
             uint64_t best=0;
             float bd=1e9f;
@@ -1113,14 +1180,15 @@ jobs:
               uint64_t pw=ls[i];
               FVector bs=PLoc(pw);
               if(!bs.ok()) continue;
-              float di=(bs-rf).len()/100;
+              float di=(bs-g_CL).len()/100;
               if(di>g_Cfg.distMax) continue;
 
-              if(g_Cfg.esp&&hc&&g_EntN<96){
+              if(g_Cfg.esp&&g_EntN<96){
                 float sx,sy,bx,by;
                 if(W2S(bs+FVector(0,0,90),&sx,&sy)&&W2S(bs-FVector(0,0,90),&bx,&by)){
                   float hg=fabsf(by-sy), wd=hg*0.45f, y1=sy, y2=by;
                   if(y2<y1){ float t=y1; y1=y2; y2=t; }
+                  if(wd<6) wd=6;
                   Ent *e=&g_Ents[g_EntN++];
                   e->x1=sx-wd*0.5f; e->y1=y1; e->x2=sx+wd*0.5f; e->y2=y2; e->d=di; e->lb[0]=0;
                   if(g_Cfg.name){
@@ -1138,24 +1206,22 @@ jobs:
                 }
               }
 
-              if(hc){
-                FVector ap=AimPt(pw);
-                FVector d=ap-g_CL;
-                if(d.len()>1){
-                  float tp=atan2f(d.z,sqrtf(d.x*d.x+d.y*d.y))*180/(float)M_PI,
-                        ty=atan2f(d.y,d.x)*180/(float)M_PI;
-                  float dp=fabsf(tp-g_CR.pitch), dy=fabsf(ty-g_CR.yaw);
-                  if(dy>180) dy=360-dy;
-                  float de=sqrtf(dp*dp+dy*dy);
-                  if(de<g_Cfg.fov&&de<bd){ bd=de; best=pw; }
-                }
+              FVector ap=AimPt(pw);
+              FVector d=ap-g_CL;
+              if(d.len()>1){
+                float tp=atan2f(d.z,sqrtf(d.x*d.x+d.y*d.y))*180/(float)M_PI,
+                      ty=atan2f(d.y,d.x)*180/(float)M_PI;
+                float dp=fabsf(tp-g_CR.pitch), dy=fabsf(ty-g_CR.yaw);
+                if(dy>180) dy=360-dy;
+                float de=sqrtf(dp*dp+dy*dy);
+                if(de<g_Cfg.fov&&de<bd){ bd=de; best=pw; }
               }
             }
 
             g_Target=best;
             if(g_Esp) [g_Esp setNeedsDisplay];
 
-            if(g_Cfg.aim&&best&&hc&&off_ROT>=0){
+            if(g_Cfg.aim&&best&&off_ROT>=0&&g_Panel.hidden){
               FVector ap=AimPt(best);
               FVector d=ap-g_CL;
               float tp=atan2f(d.z,sqrtf(d.x*d.x+d.y*d.y))*180/(float)M_PI,
@@ -1184,32 +1250,61 @@ jobs:
           }
           @end
 
-          @interface EzMenu : NSObject @end
+          @interface EzMenu : NSObject
+          + (void)start;
+          + (void)row:(NSString*)t tag:(NSInteger)g bind:(bool*)b y:(CGFloat*)y;
+          + (void)slider:(NSString*)t min:(float)mn max:(float)mx tag:(NSInteger)g bind:(float*)b y:(CGFloat*)y;
+          + (void)sw:(UISwitch*)s;
+          + (void)sl:(UISlider*)s;
+          + (void)hitbox:(UISegmentedControl*)s;
+          + (void)reload;
+          + (void)toggle;
+          + (void)showLog;
+          + (void)hideLog;
+          + (void)copyLog;
+          + (void)tick;
+          + (void)dragFab:(UIPanGestureRecognizer*)g;
+          + (void)dragPanel:(UIPanGestureRecognizer*)g;
+          @end
 
           static void ClampView(UIView *v){
             UIView *p=v.superview;
             if(!p) return;
             CGRect b=p.bounds, f=v.frame;
-            CGFloat tp=p.safeAreaInsets.top;
-            if(tp<8) tp=8;
+            UIEdgeInsets si=p.safeAreaInsets;
             if(f.size.width>b.size.width) f.size.width=b.size.width;
             if(f.size.height>b.size.height) f.size.height=b.size.height;
-            if(f.origin.x<0) f.origin.x=0;
-            if(f.origin.y<tp) f.origin.y=tp;
-            if(f.origin.x+f.size.width>b.size.width) f.origin.x=b.size.width-f.size.width;
-            if(f.origin.y+f.size.height>b.size.height) f.origin.y=b.size.height-f.size.height;
+            if(f.origin.x<si.left) f.origin.x=si.left;
+            if(f.origin.y<si.top) f.origin.y=si.top;
+            if(f.origin.x+f.size.width>b.size.width-si.right) f.origin.x=b.size.width-si.right-f.size.width;
+            if(f.origin.y+f.size.height>b.size.height-si.bottom) f.origin.y=b.size.height-si.bottom-f.size.height;
             v.frame=f;
           }
 
           static void layoutScroll(void){
             if(!g_Panel||!g_Scroll) return;
             CGFloat w=g_Panel.bounds.size.width;
-            CGFloat vis=g_Bounds.size.height-g_Panel.frame.origin.y-64-10;
-            CGFloat h=g_Panel.bounds.size.height-64;
+            CGFloat vis=g_Bounds.size.height-g_Panel.frame.origin.y-82-10;
+            CGFloat h=g_Panel.bounds.size.height-82;
             if(h>vis) h=vis;
             if(h<40) h=40;
-            g_Scroll.frame=CGRectMake(0,64,w,h);
+            g_Scroll.frame=CGRectMake(0,82,w,h);
             if(g_Scroll.contentSize.width<w) g_Scroll.contentSize=CGSizeMake(w,g_Scroll.contentSize.height);
+          }
+
+          static void layoutLog(void){
+            if(!g_LogV||!g_LogTV) return;
+            CGRect b=g_LogV.bounds;
+            UIEdgeInsets si=g_LogV.safeAreaInsets;
+            CGFloat bh=44, m=8;
+            CGFloat top=si.top+8;
+            CGFloat bot=b.size.height-si.bottom-m-bh;
+            if(bot<top+40) bot=top+40;
+            g_LogTV.frame=CGRectMake(si.left+8,top,b.size.width-si.left-si.right-16,bot-top-8);
+            CGFloat bw=(b.size.width-si.left-si.right-24)/2;
+            if(bw<60) bw=60;
+            if(g_LogCp) g_LogCp.frame=CGRectMake(si.left+8,bot,bw,bh);
+            if(g_LogCz) g_LogCz.frame=CGRectMake(si.left+16+bw,bot,bw,bh);
           }
 
           static void SavePos(NSString *k,UIView *v){
@@ -1251,10 +1346,20 @@ jobs:
               g_Bounds=b;
               g_Root.frame=b;
               g_Esp.frame=b;
+              if(g_LogV) g_LogV.frame=b;
+              layoutLog();
               ClampView(g_Fab);
               ClampView(g_Panel);
               layoutScroll();
             }
+          }
+
+          static NSString *ReadLog(void){
+            char p[512];
+            snprintf(p,sizeof(p),"%s/ezmenu.log",NSTemporaryDirectory().UTF8String);
+            NSString *s=[NSString stringWithContentsOfFile:[NSString stringWithUTF8String:p]
+                                                  encoding:NSUTF8StringEncoding error:nil];
+            return s?s:@"(brak logu)";
           }
 
           @implementation EzMenu
@@ -1266,6 +1371,7 @@ jobs:
             dispatch_async(dispatch_get_global_queue(0,0),^{ resolve(); });
 
             CGRect sb=UIScreen.mainScreen.bounds;
+            g_Bounds=sb;
             g_Root=[[PassView alloc] initWithFrame:sb];
             g_Root.backgroundColor=UIColor.clearColor;
 
@@ -1286,7 +1392,7 @@ jobs:
 
             CGFloat pw=sb.size.width-40<280?sb.size.width-40:280;
             CGFloat ph=sb.size.height-110<420?sb.size.height-110:420;
-            if(ph<220) ph=220;
+            if(ph<240) ph=240;
             g_Panel=[[UIView alloc] initWithFrame:CGRectMake(20,80,pw,ph)];
             g_Panel.backgroundColor=[UIColor colorWithWhite:0.05 alpha:0.93];
             g_Panel.layer.cornerRadius=12;
@@ -1295,29 +1401,37 @@ jobs:
             [g_Root addSubview:g_Panel];
             LoadPos(@"ez.panel",g_Panel);
 
-            UIView *hd=[[UIView alloc] initWithFrame:CGRectMake(0,0,pw,52)];
+            UIView *hd=[[UIView alloc] initWithFrame:CGRectMake(0,0,pw,70)];
             hd.backgroundColor=[UIColor colorWithWhite:0.12 alpha:1.0];
             hd.userInteractionEnabled=YES;
             hd.autoresizingMask=UIViewAutoresizingFlexibleWidth;
             [g_Panel addSubview:hd];
             [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
-            UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,6,pw-60,20)];
-            t.text=@"EZFN 12.61.0 fix6";
+            UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
+            t.text=@"EZFN 12.61.0 fix16";
             t.textColor=UIColor.whiteColor;
             t.font=[UIFont boldSystemFontOfSize:15];
             t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
             [hd addSubview:t];
 
-            g_St=[[UILabel alloc] initWithFrame:CGRectMake(12,28,pw-60,14)];
+            g_St=[[UILabel alloc] initWithFrame:CGRectMake(12,24,pw-60,16)];
             g_St.text=@"start...";
             g_St.textColor=UIColor.systemYellowColor;
-            g_St.font=[UIFont systemFontOfSize:10];
+            g_St.font=[UIFont systemFontOfSize:11];
             g_St.autoresizingMask=UIViewAutoresizingFlexibleWidth;
             [hd addSubview:g_St];
 
+            g_Err=[[UILabel alloc] initWithFrame:CGRectMake(12,42,pw-24,24)];
+            g_Err.text=@"";
+            g_Err.textColor=UIColor.systemRedColor;
+            g_Err.font=[UIFont boldSystemFontOfSize:11];
+            g_Err.numberOfLines=2;
+            g_Err.autoresizingMask=UIViewAutoresizingFlexibleWidth;
+            [hd addSubview:g_Err];
+
             UIButton *cl=[UIButton buttonWithType:UIButtonTypeSystem];
-            cl.frame=CGRectMake(pw-38,10,30,30);
+            cl.frame=CGRectMake(pw-38,8,30,30);
             cl.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin;
             [cl setTitle:@"X" forState:UIControlStateNormal];
             [cl setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
@@ -1325,7 +1439,7 @@ jobs:
             [cl addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
             [hd addSubview:cl];
 
-            g_Scroll=[[UIScrollView alloc] initWithFrame:CGRectMake(0,64,pw,ph-64)];
+            g_Scroll=[[UIScrollView alloc] initWithFrame:CGRectMake(0,82,pw,ph-82)];
             g_Scroll.showsVerticalScrollIndicator=YES;
             g_Scroll.alwaysBounceVertical=YES;
             g_Scroll.keyboardDismissMode=UIScrollViewKeyboardDismissModeOnDrag;
@@ -1333,7 +1447,7 @@ jobs:
             [g_Panel addSubview:g_Scroll];
 
             UIButton *re=[UIButton buttonWithType:UIButtonTypeCustom];
-            re.frame=CGRectMake(12,6,pw-24,32);
+            re.frame=CGRectMake(12,6,pw-104,32);
             re.backgroundColor=[UIColor colorWithRed:0.0 green:0.35 blue:0.85 alpha:0.95];
             re.layer.cornerRadius=8;
             re.titleLabel.font=[UIFont boldSystemFontOfSize:13];
@@ -1342,6 +1456,17 @@ jobs:
             [re setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
             [re addTarget:self action:@selector(reload) forControlEvents:UIControlEventTouchUpInside];
             [g_Scroll addSubview:re];
+
+            UIButton *lb=[UIButton buttonWithType:UIButtonTypeCustom];
+            lb.frame=CGRectMake(pw-84,6,72,32);
+            lb.backgroundColor=[UIColor colorWithWhite:0.3 alpha:1];
+            lb.layer.cornerRadius=8;
+            lb.titleLabel.font=[UIFont boldSystemFontOfSize:13];
+            lb.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin;
+            [lb setTitle:@"LOG" forState:UIControlStateNormal];
+            [lb setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+            [lb addTarget:self action:@selector(showLog) forControlEvents:UIControlEventTouchUpInside];
+            [g_Scroll addSubview:lb];
 
             UILabel *lg=[[UILabel alloc] initWithFrame:CGRectMake(12,42,pw-24,14)];
             lg.text=@"log: tmp/ezmenu.log";
@@ -1355,6 +1480,7 @@ jobs:
             [self row:@"Box" tag:1 bind:&g_Cfg.box y:&y];
             [self row:@"Nick" tag:2 bind:&g_Cfg.name y:&y];
             [self row:@"Dystans" tag:3 bind:&g_Cfg.dist y:&y];
+            [self row:@"Linie" tag:5 bind:&g_Cfg.line y:&y];
             [self row:@"Aimbot" tag:4 bind:&g_Cfg.aim y:&y];
 
             UISegmentedControl *hb=[[UISegmentedControl alloc] initWithItems:@[@"Głowa",@"Klatka",@"Biodro"]];
@@ -1377,8 +1503,18 @@ jobs:
             layoutScroll();
 
             [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *tm){
-              if(!g_Force&&time(NULL)-g_LastTry<20) return;
-              if(g_Force||!g_Ready||!g_Pawn) dispatch_async(dispatch_get_global_queue(0,0),^{ resolve(); });
+              ensureAttached();
+              time_t now=time(NULL);
+              if(g_Resolving) return;
+              if(g_Force||!g_Ready||!g_Pawn){
+                time_t wait=g_Fails>12?8:3;
+                if(now-g_LastTry>=wait) dispatch_async(dispatch_get_global_queue(0,0),^{ resolve(); });
+              } else if(now-g_IdxTime>60){
+                dispatch_async(dispatch_get_global_queue(0,0),^{
+                  if(g_Resolving) return;
+                  g_Resolving=true; buildIndex(); g_Resolving=false;
+                });
+              }
             }];
 
             g_Link=[CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
@@ -1411,6 +1547,7 @@ jobs:
             l.font=[UIFont systemFontOfSize:12];
             l.autoresizingMask=UIViewAutoresizingFlexibleWidth;
             [g_Scroll addSubview:l];
+            if(tg<3) g_SL[tg]=l;
             UISlider *s=[[UISlider alloc] initWithFrame:CGRectMake(12,*y+16,W-24,28)];
             s.minimumValue=mn;
             s.maximumValue=mx;
@@ -1429,24 +1566,77 @@ jobs:
               case 2: g_Cfg.name=s.isOn; break;
               case 3: g_Cfg.dist=s.isOn; break;
               case 4: g_Cfg.aim=s.isOn; break;
+              case 5: g_Cfg.line=s.isOn; break;
             }
           }
           + (void)sl:(UISlider*)s {
-            if(s.tag==100) g_Cfg.fov=s.value;
-            else if(s.tag==101) g_Cfg.smooth=s.value;
-            else g_Cfg.distMax=s.value;
+            if(s.tag==100){ g_Cfg.fov=s.value; g_SL[0].text=[NSString stringWithFormat:@"FOV: %.0f",s.value]; }
+            else if(s.tag==101){ g_Cfg.smooth=s.value; g_SL[1].text=[NSString stringWithFormat:@"Smooth: %.0f",s.value]; }
+            else { g_Cfg.distMax=s.value; g_SL[2].text=[NSString stringWithFormat:@"Max dyst.: %.0f",s.value]; }
           }
           + (void)hitbox:(UISegmentedControl*)s { g_Cfg.hitbox=(int)s.selectedSegmentIndex; }
+
+          + (void)showLog {
+            if(!g_Root) return;
+            if(!g_LogV){
+              CGRect b=g_Bounds.size.width>1?g_Bounds:UIScreen.mainScreen.bounds;
+              g_LogV=[[UIView alloc] initWithFrame:b];
+              g_LogV.backgroundColor=[UIColor colorWithWhite:0 alpha:0.94];
+
+              UITextView *tv=[[UITextView alloc] initWithFrame:CGRectZero];
+              tv.backgroundColor=[UIColor colorWithWhite:0.08 alpha:1];
+              tv.textColor=UIColor.systemGreenColor;
+              tv.font=[UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
+              tv.editable=NO;
+              g_LogTV=tv;
+              [g_LogV addSubview:tv];
+
+              UIButton *cp=[UIButton buttonWithType:UIButtonTypeSystem];
+              cp.backgroundColor=[UIColor colorWithRed:0 green:0.4 blue:0.9 alpha:1];
+              cp.layer.cornerRadius=8;
+              [cp setTitle:@"Kopiuj" forState:UIControlStateNormal];
+              [cp setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+              [cp addTarget:self action:@selector(copyLog) forControlEvents:UIControlEventTouchUpInside];
+              g_LogCp=cp;
+              [g_LogV addSubview:cp];
+
+              UIButton *cz=[UIButton buttonWithType:UIButtonTypeSystem];
+              cz.backgroundColor=[UIColor colorWithWhite:0.25 alpha:1];
+              cz.layer.cornerRadius=8;
+              [cz setTitle:@"Zamknij" forState:UIControlStateNormal];
+              [cz setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+              [cz addTarget:self action:@selector(hideLog) forControlEvents:UIControlEventTouchUpInside];
+              g_LogCz=cz;
+              [g_LogV addSubview:cz];
+
+              [g_Root addSubview:g_LogV];
+            }
+            g_LogV.frame=g_Root.bounds;
+            g_LogV.hidden=NO;
+            layoutLog();
+            NSString *s=ReadLog();
+            g_LogTV.text=s;
+            if(s.length>2) [g_LogTV scrollRangeToVisible:NSMakeRange(s.length-1,1)];
+          }
+          + (void)hideLog { if(g_LogV) g_LogV.hidden=YES; }
+          + (void)copyLog {
+            UIPasteboard.generalPasteboard.string=ReadLog();
+            g_LogTV.text=[NSString stringWithFormat:@"SKOPIOWANE - wklej w czacie\n\n%@",g_LogTV.text];
+          }
 
           + (void)reload {
             g_Force=true;
             g_Ready=false;
             g_World=0;
+            g_GS=0;
             Drop();
             g_EntN=0;
+            dropAnchor();
+            g_ImgDone=false;
             if(g_Esp) [g_Esp setNeedsDisplay];
-            strcpy(g_Status,"przeliczam offsety...");
-            ezlog("reload pressed");
+            strcpy(g_Status,"przeliczam offsety");
+            g_LastErr[0]=0;
+            ezlog("reload pressed, cache dropped");
             if(!g_Resolving) dispatch_async(dispatch_get_global_queue(0,0),^{ resolve(); });
           }
           + (void)toggle { g_Panel.hidden=!g_Panel.hidden; }
@@ -1472,10 +1662,16 @@ jobs:
           }
 
           + (void)tick {
-            ensureAttached();
             if(g_Ready) Tick();
             g_St.text=[NSString stringWithUTF8String:g_Status];
             g_St.textColor=g_Ready?UIColor.systemGreenColor:UIColor.systemYellowColor;
+            if(g_LastErr[0]){
+              g_Err.text=[NSString stringWithUTF8String:g_LastErr];
+              g_Err.textColor=UIColor.systemRedColor;
+            } else {
+              g_Err.text=[NSString stringWithUTF8String:g_Info];
+              g_Err.textColor=UIColor.darkGrayColor;
+            }
           }
           @end
 
@@ -1490,11 +1686,14 @@ jobs:
 
       - name: build
         run: |
+          SDK="$PWD/sdks/iPhoneOS14.5.sdk"
           clang++ -target arm64-apple-ios14.0 \
-              -isysroot "$PWD/sdks/iPhoneOS14.5.sdk" \
-              -F"$PWD/sdks/iPhoneOS14.5.sdk/System/Library/Frameworks" \
+              -isysroot "$SDK" \
+              -F"$SDK/System/Library/Frameworks" \
               -std=c++17 -fobjc-arc -fblocks -O2 -w -DNDEBUG \
-              -dynamiclib -fuse-ld=lld -nostdlib++ \
+              -fno-exceptions -fno-rtti \
+              -dynamiclib -fuse-ld=lld \
+              -L"$SDK/usr/lib" -lc++ -lc++abi \
               -Wl,-undefined,dynamic_lookup \
               -Wl,-install_name,@executable_path/EzMenu.dylib \
               -Wl,-platform_version,ios,14.0,14.5 \
@@ -1505,6 +1704,7 @@ jobs:
         run: |
           file EzMenu.dylib
           ls -la EzMenu.dylib
+          test "$(stat -c%s EzMenu.dylib)" -gt 10000
           sha256sum EzMenu.dylib
 
       - uses: actions/upload-artifact@v4
