@@ -859,12 +859,33 @@ jobs:
               snprintf(g_Info,sizeof(g_Info),"pc=%d ps=%d gs=%d",g_Idx.pcn,g_Idx.psn,g_Idx.gsn);
           }
 
+          static int pcScore(uint64_t o){
+              if(o<0x10000||(o&7)||!cls_has(o,"PlayerController")) return -1;
+              int sc=0;
+              if(find_ptr(o,0x2000,"NetConnection")>=0) sc+=4;
+              if(find_ptr(o,0x1000,"LocalPlayer")>=0) sc+=3;
+              int32_t ps=find_ptr(o,0x1000,"PlayerState");
+              if(ps>=0){
+                  uint64_t p=r<uint64_t>(o+ps);
+                  if(p>0x10000&&cls_has(p,"PlayerState")){
+                      sc+=2;
+                      int32_t pw=find_ptr(p,0x1000,"Pawn");
+                      if(pw>=0){
+                          uint64_t pwv=r<uint64_t>(p+pw);
+                          if(pwv>0x10000&&cls_has(pwv,"Pawn")) sc+=2;
+                      }
+                  }
+              }
+              if(find_ptr(o,0x2000,"CameraManager")>=0) sc+=1;
+              return sc;
+          }
+
           static bool PCFromLP(uint64_t lp){
               if(!lp) return false;
               if(off_LPC<0) off_LPC=find_ptr(lp,0x1000,"PlayerController");
               if(off_LPC<0) return false;
               uint64_t pc=r<uint64_t>(lp+off_LPC);
-              if(pc>0x10000&&!(pc&7)&&cls_has(pc,"PlayerController")){ g_PC=pc; return true; }
+              if(pc>0x10000&&!(pc&7)&&pcScore(pc)>=2){ g_PC=pc; return true; }
               return false;
           }
 
@@ -885,16 +906,14 @@ jobs:
               }
               if(g_PC) return;
 
-              uint64_t withLP=0, withCam=0, withPS=0;
+              int best=-1; uint64_t bo=0;
               for(int i=0;i<g_Idx.pcn;i++){
-                  uint64_t o=g_Idx.pc[i];
-                  if(!withPS&&find_ptr(o,0x1000,"PlayerState")>=0) withPS=o;
-                  if(!withLP&&find_ptr(o,0x1000,"LocalPlayer")>=0) withLP=o;
-                  if(!withCam&&find_ptr(o,0x2000,"CameraManager")>=0) withCam=o;
+                  int sc=pcScore(g_Idx.pc[i]);
+                  if(sc>best){ best=sc; bo=g_Idx.pc[i]; }
+                  if(best>=9) break;
               }
-              if(withCam) g_PC=withCam;
-              else if(withLP) g_PC=withLP;
-              else if(withPS) g_PC=withPS;
+              ezlog("pickPC best=%d pc=%d",best,g_Idx.pcn);
+              if(best>=2) g_PC=bo;
               else if(g_Idx.pcn) g_PC=g_Idx.pc[0];
           }
 
@@ -1051,7 +1070,15 @@ jobs:
                   FAIL(dg);
               }
 
-              if(off_PCPS<0) off_PCPS=find_ptr(g_PC,0x1000,"PlayerState");
+              if(off_PCPS<0){
+                  off_PCPS=find_ptr(g_PC,0x1000,"PlayerState");
+                  if(off_PCPS<0){
+                      g_PC=0;
+                      pickPC();
+                      if(g_PC) off_PCPS=find_ptr(g_PC,0x1000,"PlayerState");
+                  }
+                  if(off_PCPS<0){ g_Fails++; FAIL("zly PlayerController (brak PS)"); }
+              }
               if(off_PSP<0){ uint64_t ps=anyPS(); if(ps) off_PSP=find_ptr(ps,0x1000,"Pawn"); }
               if(off_PSN<0){ uint64_t ps=anyPS(); if(ps) off_PSN=find_str(ps,0x800); }
 
@@ -1544,7 +1571,7 @@ jobs:
               [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
               UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-              t.text=@"EZFN 12.61.0 fix19";
+              t.text=@"EZFN 12.61.0 fix20";
               t.textColor=UIColor.whiteColor;
               t.font=[UIFont boldSystemFontOfSize:15];
               t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
