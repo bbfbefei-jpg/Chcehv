@@ -1091,6 +1091,7 @@ jobs:
           }
 
           /* ---------- World / Level: wyprowadzane z aktora po lancuchu Outer ---------- */
+          static int32_t find_actor_arr(uint64_t lvl);
           static bool deriveWorldLevel(uint64_t actor){
                           if(!actor||(actor&7)||!HeapHas(actor)) return false;
                           uint64_t lvl=r<uint64_t>(actor+0x20);
@@ -2084,7 +2085,7 @@ jobs:
                           [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
                           UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                          t.text=@"EZFN 12.61.0 fix39";
+                          t.text=@"EZFN 12.61.0 fix40";
                           t.textColor=UIColor.whiteColor;
                           t.font=[UIFont boldSystemFontOfSize:15];
                           t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
