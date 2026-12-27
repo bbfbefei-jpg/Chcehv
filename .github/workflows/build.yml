@@ -552,13 +552,18 @@ jobs:
                   const char *c=cls_name(o);
                   return !c||strstr(c,"Controller");
           }
+
           static bool isPawnObj(uint64_t o){
                   if(o<0x10000||(o&7)||!HeapHas(o)) return false;
                   const char *c=cls_name(o);
-                  if(!c||!strstr(c,"Pawn")) return false;
+                  if(!c) return false;
+                  if(!strstr(c,"Pawn")) return false;
+                  if(strstr(c,"Movement")) return false;
                   if(strstr(c,"Component")) return false;
                   if(strstr(c,"Controller")) return false;
                   if(strstr(c,"Settings")) return false;
+                  if(strstr(c,"AnimInstance")) return false;
+                  if(strstr(c,"Subsystem")) return false;
                   return true;
           }
 
@@ -822,7 +827,7 @@ jobs:
           static int32_t off_WLVL=-1, off_LACT=-1, off_PSPAWN=-1;
           static uint64_t g_World=0, g_GS=0, g_PC=0, g_Pawn=0, g_Target=0, g_Level=0;
           static uint64_t g_ActorPawns[256];
-          static int g_ActorN=0, g_ActTick=0, g_SaneN=0;
+          static int g_ActorN=0, g_ActTick=0, g_SaneN=0, g_LocN=0;
           static FVector g_CL;
           static FRotator g_CR;
           static float g_FOV=90;
@@ -838,13 +843,13 @@ jobs:
                   if(!c||!strstr(c,"World")) return false;
                   return true;
           }
-          static void Drop(void){ g_PC=0; g_Pawn=0; g_Target=0; g_CamMgr=0; g_LocalPS=0; g_Level=0; g_ActorN=0; }
+          static void Drop(void){ g_PC=0; g_Pawn=0; g_Target=0; g_CamMgr=0; g_LocalPS=0; g_Level=0; g_ActorN=0; g_LocN=0; }
 
           static void resetOffsets(void){
                   off_LPC=off_GILP=off_WGI=off_WGS=off_GSPS=off_PSP=off_PSN=off_PCP=off_PCPS=off_CAMM=off_CAM=off_ROT=off_ROOT=off_LOC=-1;
                   off_WLVL=off_LACT=off_PSPAWN=-1;
                   g_World=0; g_GS=0; g_PC=0; g_Pawn=0; g_Target=0; g_Level=0;
-                  g_ActorN=0;
+                  g_ActorN=0; g_LocN=0;
                   g_LP=0; g_CamMgr=0; g_LocalPS=0; g_PCWeak=false;
                   g_PClp=false;
                   g_Ready=false;
@@ -1130,12 +1135,14 @@ jobs:
 
           static void scanPawnsGlobal(void){
                   if(!gChunks) return;
+                  g_ActorN=0;
                   int max=obj_limit();
                   if(max>600000) max=600000;
                   FVector ref; bool haveRef=false;
                   if(g_Pawn){ ref=PLoc(g_Pawn); haveRef=locSane(ref); }
                   for(int i=0;i<max&&g_ActorN<256;i++){
                           uint64_t o=obj_at(i);
+                          if(o<0x10000||(o&7)) continue;
                           if(!isPawnObj(o)) continue;
                           if(is_cdo(o)) continue;
                           if(haveRef){
@@ -1197,12 +1204,13 @@ jobs:
                                           else { float d=(v-first).len(); if(d>sp) sp=d; }
                                           c++;
                                   }
-                                  if(c<2||sp<1.0f) continue;
+                                  if(c<2||sp<10.0f) continue;
                                   if(c>bestC){ bestC=c; bestR=rO; bestO=(int32_t)o; bestSp=sp; }
                           }
                   }
                   if(bestR<0||bestO<0) return false;
                   off_ROOT=bestR; off_LOC=bestO;
+                  g_LocN=g_ActorN;
                   const char *cn=nullptr;
                   uint64_t rt=r<uint64_t>(sample[0]+bestR);
                   if(rt>0x10000) cn=cls_name(rt);
@@ -1423,11 +1431,15 @@ jobs:
 
                   strcpy(g_Status,"lista");
                   refreshActors();
-                  if(g_ActorN==0) scanPawnsGlobal();
+                  if(g_ActorN<3||!g_Level) scanPawnsGlobal();
                   ezlog("aktorow-pawn=%d level=%p act=%d",g_ActorN,(void*)g_Level,off_LACT);
                   for(int i=0;i<g_ActorN&&i<5;i++){
                           const char *cn=cls_name(g_ActorPawns[i]);
                           ezlog("  pawn[%d] %p cls=%s",i,(void*)g_ActorPawns[i],cn?cn:"?");
+                  }
+                  if(off_LOC>=0&&g_LocN>0&&g_ActorN>g_LocN+2){
+                          ezlog("wiecej pawnów (%d>%d) - offsety od nowa",g_ActorN,g_LocN);
+                          off_ROOT=-1; off_LOC=-1; g_LocN=0;
                   }
 
                   strcpy(g_Status,"pawn");
@@ -1458,9 +1470,9 @@ jobs:
                           g_SaneN=sanePawns();
                           int tot=g_ActorN<16?g_ActorN:16;
                           ezlog("loc sane=%d/%d",g_SaneN,tot);
-                          if(tot>=4&&(off_LOC<0||g_SaneN*2<tot)){
+                          if(tot>=3&&(off_LOC<0||g_SaneN*2<tot)){
                                   ezlog("loc slabe - przeliczam");
-                                  off_ROOT=-1; off_LOC=-1;
+                                  off_ROOT=-1; off_LOC=-1; g_LocN=0;
                                   if(!discoverLoc()){
                                           ezlog("loc nadal zle");
                                           if(!g_CamMgr&&camMgrFresh()) ezlog("kamera po przeliczeniu");
@@ -1922,7 +1934,7 @@ jobs:
                   [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
                   UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                  t.text=@"EZFN 12.61.0 fix36";
+                  t.text=@"EZFN 12.61.0 fix37";
                   t.textColor=UIColor.whiteColor;
                   t.font=[UIFont boldSystemFontOfSize:15];
                   t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
@@ -2019,7 +2031,7 @@ jobs:
                           ensureAttached();
                           time_t now=time(NULL);
                           if(g_Resolving) return;
-                          if(g_Force||!g_Ready||!g_Pawn||off_LOC<0||g_ActorN==0||off_ROT<0||off_CAM<0){
+                          if(g_Force||!g_Ready||!g_Pawn||off_LOC<0||g_ActorN<3||off_ROT<0||off_CAM<0){
                                   time_t wait=g_Fails>12?8:3;
                                   if(now-g_LastTry>=wait) dispatch_async(dispatch_get_global_queue(0,0),^{ resolve(); });
                           } else if(now-g_IdxTime>60){
