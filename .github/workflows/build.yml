@@ -524,10 +524,13 @@ jobs:
                           if(strstr(c,"ViewModel")) return -1;
                           if(strstr(c,"Testing")) return -1;
                           if(strstr(c,"AbilitySystem")) return -1;
+                          if(strstr(c,"Emitter")) return -1;
+                          if(strstr(c,"Projectile")) return -1;
                           if(strstr(c,"FortPlayerPawn")) return 0;
-                          if(strstr(c,"SpectatorPawn")) return 1;
                           if(strstr(c,"PlayerPawn")) return 2;
+                          if(strstr(c,"SpectatorPawn")) return 1;
                           if(!strcmp(c,"Pawn")) return 3;
+                          if(!strcmp(c,"DefaultPawn")) return 3;
                           if(!strstr(c,"Pawn")) return -1;
                           return 4;
           }
@@ -536,7 +539,7 @@ jobs:
                           return c&&strstr(c,"Drone");
           }
           static int32_t off_ROOT_CACHE=-1;
-          static const int32_t ROOT_SEEDS[]={0x130,0x128,0x138,0x140,0x148,0x150,0x120,0x158,0x160};
+          static const int32_t ROOT_SEEDS[]={0x130,0x128,0x138,0x140,0x148,0x150,0x120,0x158,0x160,0x168,0x170};
           static void saveRoot(int32_t off){
                           if(off<=0||off==off_ROOT_CACHE) return;
                           [[NSUserDefaults standardUserDefaults] setObject:@(off) forKey:@"ez.root"];
@@ -563,7 +566,7 @@ jobs:
                                           if(s==off_ROOT_CACHE) continue;
                                           if(rootOk(o,s)){ off_ROOT_CACHE=s; saveRoot(s); return s; }
                           }
-                          for(uint32_t off=0x8;off<0x800;off+=8){
+                          for(uint32_t off=0x8;off<0xA00;off+=8){
                                           uint64_t c=r<uint64_t>(o+off);
                                           if(c<0x10000||(c&7)||!HeapHas(c)) continue;
                                           if(r<uint64_t>(c+0x20)!=o) continue;
@@ -578,7 +581,7 @@ jobs:
                           if(o<0x10000||(o&7)||!HeapHas(o)) return false;
                           return pawnRank(cls_name(o))>=0;
           }
-          static inline int obj_limit(void){ int32_t c=gNum; return c>3000000?3000000:c; }
+          static inline int obj_limit(void){ int32_t c=gNum; return c>6000000?6000000:c; }
           template <typename F>
           static void scanObjs(F fn,int maxObj,time_t dl){
                           if(!gChunks) return;
@@ -1285,15 +1288,14 @@ jobs:
           static void scanPawnsGlobal(void){
                           if(!gChunks) return;
                           g_ActorN=0;
-                          time_t dl=time(NULL)+9;
-                          int max=obj_limit();
-                          for(int i=0;i<max&&g_ActorN<256;i++){
-                                          if((i&0x7FF)==0&&time(NULL)>dl) break;
-                                          uint64_t o=obj_at(i);
-                                          if(o<0x10000||(o&7)) continue;
-                                          if(!isPawnObj(o)) continue;
+                          time_t dl=time(NULL)+25;
+                          scanObjs([](uint64_t o){
+                                          if(g_ActorN>=256) return;
+                                          if(o<0x10000||(o&7)) return;
+                                          if(!isPawnObj(o)) return;
                                           addPawn(o);
-                          }
+                          },6000000,dl);
+                          ezlog("skan pawnow: n=%d obj=%d",g_ActorN,gNum);
                           sortByRank();
           }
           static void refreshActorsFast(void){
@@ -1307,7 +1309,7 @@ jobs:
                                           if(o<0x10000||(o&7)) return;
                                           if(!isPawnObj(o)) return;
                                           addPawn(o);
-                          },600000,time(NULL)+4);
+                          },6000000,time(NULL)+8);
                           sortByRank();
                           if(g_ActorN<3&&kn>=3){
                                           g_ActorN=kn;
@@ -1674,7 +1676,7 @@ jobs:
                                           const char *c=cls_name(o);
                                           if(!c) continue;
                                           if(!strstr(c,"Pawn")&&!strstr(c,"Fort")&&!strstr(c,"Player")) continue;
-                                          ezlog("  diag[%d] %p %s",i,(void*)o,c);
+                                          ezlog("  diag[%d] %p %s rk=%d",i,(void*)o,c,pawnRank(c));
                                           shown++;
                           }
                           ezlog("diag: pawnów brak, przejrzano do %d, rootCache=%d",max,off_ROOT_CACHE);
@@ -1760,7 +1762,7 @@ jobs:
                                           if(p>0x10000&&cls_has(p,"PlayerState")) g_LocalPS=p;
                           }
                           if(!g_PC&&g_Pawn) findPCFromPawn();
-                          if(!off_ROT&&off_CAM>=0&&g_PC&&off_ROT<0){
+                          if(off_ROT<0&&off_CAM>=0&&g_PC){
                                           FRotator cr;
                                           if(povRot(&cr)){
                                                           for(int pass=0;pass<2&&off_ROT<0;pass++){
@@ -1790,7 +1792,7 @@ jobs:
                           if(g_ActorN==0) strcpy(g_Status,"OK - pusty swiat (lobby)");
                           else if(!listHasReal()) strcpy(g_Status,"OK - zla lista");
                           else if(off_LOC<0) strcpy(g_Status,"OK - brak lokalizacji");
-                          else if(off_CAM<0) strcpy(g_Status,"OK - brak kamery");
+                          else if(off_CAM<0) strcpy(g_Status,"OK - bez kamery");
                           else if(!g_Pawn) strcpy(g_Status,"OK - brak pawna");
                           else strcpy(g_Status,"OK");
                           ezlog("--- OK");
@@ -2226,7 +2228,7 @@ jobs:
                           [g_Panel addSubview:hd];
                           [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
                           UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                          t.text=@"EZFN 12.61.0 fix53";
+                          t.text=@"EZFN 12.61.0 fix54";
                           t.textColor=UIColor.whiteColor;
                           t.font=[UIFont boldSystemFontOfSize:15];
                           t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
@@ -2488,7 +2490,7 @@ jobs:
       - name: build
         run: |
           SDK="$PWD/sdks/iPhoneOS14.5.sdk"
-          grep -c "locFromCam" EzMenu.mm
+          grep -c "scanPawnsGlobal" EzMenu.mm
           clang++ -target arm64-apple-ios14.0 \
                           -isysroot "$SDK" \
                           -F"$SDK/System/Library/Frameworks" \
