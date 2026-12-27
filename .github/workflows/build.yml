@@ -238,15 +238,20 @@ jobs:
               return (l<1||l>1000)?-1:l;
           }
 
-          static const char *NameEntry(int32_t i){
-              if(!gNames||i<0) return nullptr;
+          static bool NameTo(int32_t i,char *dst,size_t cap){
+              if(!gNames||i<0||cap<2) return false;
               uint64_t blk=r<uint64_t>((uint64_t)gNames+((i>>g_BS)<<3));
-              if(blk<0x10000||!HeapHas(blk)) return nullptr;
+              if(blk<0x10000||!HeapHas(blk)) return false;
               int32_t o=(i&((1<<g_BS)-1))*g_NStride;
               int l=lenOf(r<uint16_t>(blk+o),g_LS);
-              if(l<0) return nullptr;
-              if(!mem_read(blk+o+2,gNameBuf,(size_t)l)) return nullptr;
-              gNameBuf[l]=0;
+              if(l<0||(size_t)l>=cap) return false;
+              if(!mem_read(blk+o+2,dst,(size_t)l)) return false;
+              dst[l]=0;
+              return true;
+          }
+
+          static const char *NameEntry(int32_t i){
+              if(!NameTo(i,gNameBuf,sizeof(gNameBuf))) return nullptr;
               return gNameBuf;
           }
 
@@ -524,9 +529,13 @@ jobs:
           }
 
           static const char *cls_name(uint64_t o){
+              static char ring[4][128];
+              static int rr=0;
               if(!o) return nullptr;
               uint64_t c=r<uint64_t>(o+0x10);
-              return c?NameEntry(r<int32_t>(c+0x18)):nullptr;
+              if(c<0x10000) return nullptr;
+              char *d=ring[rr]; rr=(rr+1)&3;
+              return NameTo(r<int32_t>(c+0x18),d,128)?d:nullptr;
           }
           static bool cls_has(uint64_t o,const char *s){
               const char *c=cls_name(o);
@@ -849,7 +858,7 @@ jobs:
                   const char *c=cls_name(o);
                   if(!c||is_cdo(o)) return;
                   if(g_Idx.gin<6&&(strstr(c,"GameInstance")||(strstr(c,"Instance")&&!strstr(c,"Module")&&!strstr(c,"Subsystem")))){ g_Idx.gi[g_Idx.gin++]=o; return; }
-                  if(g_Idx.lpn<24&&strstr(c,"LocalPlayer")){ g_Idx.lp[g_Idx.lpn++]=o; return; }
+                  if(g_Idx.lpn<24&&strstr(c,"LocalPlayer")&&!strstr(c,"Function")){ g_Idx.lp[g_Idx.lpn++]=o; return; }
                   if(g_Idx.cmn<16&&strstr(c,"CameraManager")){ g_Idx.cm[g_Idx.cmn++]=o; return; }
                   if(g_Idx.pcn<32&&strstr(c,"PlayerController")){ g_Idx.pc[g_Idx.pcn++]=o; return; }
                   if(g_Idx.gsn<16&&strstr(c,"GameState")){ g_Idx.gs[g_Idx.gsn++]=o; return; }
@@ -876,6 +885,7 @@ jobs:
 
           static bool PCFromLP(uint64_t lp){
               if(!lp||(lp&7)||!HeapHas(lp)) return false;
+              if(!cls_has(lp,"LocalPlayer")) return false;
               uint64_t best=0; int32_t bestO=-1; int bestSc=-1;
               for(uint32_t o=0x8;o<0x800;o+=8){
                   uint64_t pc=r<uint64_t>(lp+o);
@@ -1619,7 +1629,7 @@ jobs:
               [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
               UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-              t.text=@"EZFN 12.61.0 fix28";
+              t.text=@"EZFN 12.61.0 fix29";
               t.textColor=UIColor.whiteColor;
               t.font=[UIFont boldSystemFontOfSize:15];
               t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
@@ -1920,6 +1930,8 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
+          name: EzMenu
+          with:
           name: EzMenu
           path: EzMenu.dylib
           if-no-files-found: noerror
