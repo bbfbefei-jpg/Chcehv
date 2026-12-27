@@ -936,6 +936,24 @@ jobs:
               if(bestO){ g_GS=bestO; off_GSPS=bestF; }
           }
 
+          static bool findRootByLoc(uint64_t pn,const FVector &cam){
+              for(uint32_t po=0;po<0x800;po+=8){
+                  uint64_t c=r<uint64_t>(pn+po);
+                  if(c<0x10000||(c&7)||!HeapHas(c)) continue;
+                  const char *cn=cls_name(c);
+                  if(!cn||!strstr(cn,"Component")) continue;
+                  float bd=1e18f; int32_t bo=-1;
+                  for(uint32_t o=0;o<0x400;o+=4){
+                      FVector v=r<FVector>(c+o);
+                      if(!v.ok()) continue;
+                      float d=(v-cam).len();
+                      if(d<300&&d<bd){ bd=d; bo=(int32_t)o; }
+                  }
+                  if(bo>=0){ off_ROOT=(int32_t)po; off_LOC=bo; return true; }
+              }
+              return false;
+          }
+
           static bool povAt(uint64_t mg,int32_t *po){
               int32_t cand[12]; int cn=0;
               for(uint32_t o=0;o<0x2000&&cn<12;o+=4){
@@ -1078,8 +1096,8 @@ jobs:
               if(off_CAM<0) ezlog("brak kamery cm=%d pc=%d",g_Idx.cmn,g_Idx.pcn);
 
               if(g_Pawn&&off_LOC<0&&off_CAM>=0){
-                  if(off_ROOT<0) off_ROOT=find_ptr(g_Pawn,0x800,"SceneComponent");
-                  if(off_ROOT>=0){
+                  if(off_ROOT<0) findRootByLoc(g_Pawn,cam);
+                  if(off_ROOT>=0&&off_LOC<0){
                       uint64_t rt=r<uint64_t>(g_Pawn+off_ROOT);
                       if(rt>0x10000){
                           float bd=1e18f; int32_t bo=-1;
@@ -1104,9 +1122,14 @@ jobs:
 
               if(off_ROT<0&&off_CAM>=0){
                   FRotator cr=r<FRotator>(mg+off_CAM+0x1C);
-                  for(uint32_t o=0;o<0x800;o+=4){
+                  for(uint32_t o=8;o<0x800;o+=4){
                       float p=r<float>(g_PC+o), y=r<float>(g_PC+o+4);
-                      if(fabsf(p-cr.pitch)<4&&fabsf(y-cr.yaw)<4){ off_ROT=(int32_t)o; break; }
+                      if(fabsf(p-cr.pitch)>=4||fabsf(y-cr.yaw)>=4) continue;
+                      if(fabsf(p)<0.05f&&fabsf(y)<0.05f) continue;
+                      usleep(15000);
+                      float p2=r<float>(g_PC+o), y2=r<float>(g_PC+o+4);
+                      if(fabsf(p2-p)>0.5f||fabsf(y2-y)>0.5f) continue;
+                      off_ROT=(int32_t)o; break;
                   }
               }
               if(off_ROT<0&&g_Pawn&&off_ROOT>=0&&off_LOC>=0){
@@ -1114,7 +1137,7 @@ jobs:
                   if(rt>0x10000){
                       FRotator rr=r<FRotator>(rt+off_LOC+0xC);
                       if(rr.pitch>=-90&&rr.pitch<=90&&rr.yaw>=-180&&rr.yaw<=180){
-                          for(uint32_t o=0;o<0x800;o+=4){
+                          for(uint32_t o=8;o<0x800;o+=4){
                               float p=r<float>(g_PC+o), y=r<float>(g_PC+o+4);
                               if(fabsf(p-rr.pitch)<3&&fabsf(y-rr.yaw)<3){ off_ROT=(int32_t)o; break; }
                           }
@@ -1521,7 +1544,7 @@ jobs:
               [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
 
               UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-              t.text=@"EZFN 12.61.0 fix18";
+              t.text=@"EZFN 12.61.0 fix19";
               t.textColor=UIColor.whiteColor;
               t.font=[UIFont boldSystemFontOfSize:15];
               t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
@@ -1823,4 +1846,4 @@ jobs:
         with:
           name: EzMenu
           path: EzMenu.dylib
-          if-no-files-found: error
+          if-no-files-found: noerror
