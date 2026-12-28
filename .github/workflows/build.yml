@@ -3268,5 +3268,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: EzMenu
-          filename: EzMenu.dylib
+          path: EzMenu.dylib
           if-no-files-found: error
