@@ -54,7 +54,7 @@ jobs:
           static bool g_Ready=false,g_Resolving=false,g_MemInit=false,g_ImgDone=false,g_PClp=false,g_PCWeak=false,g_Refreshing=false,g_CamOk=false;
           static volatile bool g_Force=false;
           static uint64_t g_LP=0,g_CamMgr=0,g_LocalPS=0,g_BestCh=0,g_GObjAddr=0;
-          static int g_ReadFails=0,g_Fails=0,g_ObjTries=0,g_VerOK=0,g_VerTot=0,g_BestSc=0,g_BestSt=0,g_EntN=0,g_Dry=0,g_CamBad=0,g_ObjLayout=0,g_ActorN=0,g_LocN=0,g_FarN=0,g_NZ=0,g_LastSelfChk=0;
+          static int g_ReadFails=0,g_Fails=0,g_ObjTries=0,g_VerOK=0,g_VerTot=0,g_BestSc=0,g_BestSt=0,g_EntN=0,g_Dry=0,g_BadT=0,g_CamBad=0,g_ObjLayout=0,g_ActorN=0,g_LocN=0,g_FarN=0,g_NZ=0,g_LastSelfChk=0;
           static time_t g_LastTry=0,g_IdxTime=0,g_RotLog=0,g_PawnTime=0,g_ListTime=0,g_HeapLast=0;
           static char g_Status[96]="start",g_LastErr[96]="",g_Info[128]="";
           static vm_map_t gTask=MACH_PORT_NULL;
@@ -960,7 +960,7 @@ jobs:
                       off_WLVL=off_LACT=off_PSPAWN=-1;
                       g_World=0;g_GS=0;g_PC=0;g_Pawn=0;g_Target=0;g_Level=0;
                       g_ActorN=0;g_LocN=0;g_LP=0;g_CamMgr=0;g_LocalPS=0;g_PCWeak=false;g_PClp=false;g_Ready=false;g_LocActorN=0;
-                      g_ActSrcN=0;g_ActLive=0;g_ActHeap=false;
+                      g_ActSrcN=0;g_ActLive=0;g_ActHeap=false;g_BadT=0;
           }
           static uint64_t camLoc(void){
                       if(off_CAMM>=0&&g_PC){
@@ -1349,15 +1349,24 @@ jobs:
           static bool realPawnExists(void){
                       for(int i=0;i<g_ActorN;i++){
                                           if(g_ActorCDO[i]) continue;
-                                          int rk=pawnRank(cls_name(g_ActorPawns[i]));
+                                          uint64_t p=g_ActorPawns[i];
+                                          if(off_LOC>0&&!locSane(PLocP(p))) continue;
+                                          int rk=pawnRank(cls_name(p));
                                           if(rk>=0&&rk<=1) return true;
                       }
                       return false;
           }
           static int realPawnN(void){
                       int n=0;
-                      for(int i=0;i<g_ActorN;i++) if(!g_ActorCDO[i]) n++;
+                      for(int i=0;i<g_ActorN;i++){
+                                          if(g_ActorCDO[i]) continue;
+                                          if(off_LOC>0&&!locSane(PLocP(g_ActorPawns[i]))) continue;
+                                          n++;
+                      }
                       return n;
+          }
+          static bool lobbyish(void){
+                      return g_ActLive==0||off_LACT<=0;
           }
           static uint64_t pickLocalPawn(void){
                       FVector cam; bool hc=camLocFresh(&cam,nullptr);
@@ -1719,7 +1728,9 @@ jobs:
           static bool listHasReal(void){
                       for(int i=0;i<g_ActorN;i++){
                                           if(g_ActorCDO[i]) continue;
-                                          int rk=pawnRank(cls_name(g_ActorPawns[i]));
+                                          uint64_t p=g_ActorPawns[i];
+                                          if(off_LOC>0&&!locSane(PLocP(p))) continue;
+                                          int rk=pawnRank(cls_name(p));
                                           if(rk>=0&&rk<=1) return true;
                       }
                       return false;
@@ -1747,7 +1758,7 @@ jobs:
                       off_LOC=l; off_ROOT=rt;
                       int nz=offNonZero(l);
                       int sn=0; float sp=locSpreadOf(l,&sn);
-                      if(nz<4||(sp<80.f&&realCarrierN()>=3)){
+                      if(nz<2||(sp<80.f&&realCarrierN()>=3&&nz<5)){
                                                       ezlog("cache loc zly nz=%d sn=%d sp=%.0f",nz,sn,sp);
                                                       off_LOC=po; off_ROOT=pr;
                                                       return false;
@@ -1792,11 +1803,10 @@ jobs:
                       FVector cam; bool hc=camLocFresh(&cam,nullptr);
                       int near=hc?locNearCam(o):0;
                       int real=realCarrierN();
-                      if(nz<4) return false;
+                      if(nz<3) return false;
                       if(hc&&near<1) return false;
-                      if(real>=3){ if(sp<80.f) return false; }
-                      else if(sp<80.f&&nz<8) return false;
-                      if(!stable&&nz<4) return false;
+                      if(!lobbyish()&&real>=3&&sp<60.f&&nz<6) return false;
+                      if(!stable&&nz<3) return false;
                       if(g_CarrierN<2&&!stable) return false;
                       off_LOC=o;
                       if(off_ROOT<0) for(int i=0;i<g_ActorN;i++) if(g_ActorRoot[i]>0){off_ROOT=g_ActorRoot[i];break;}
@@ -2036,7 +2046,7 @@ jobs:
                                                                                   g_HeapLast=time(NULL);
                                                                                   actorsFromHeap(12);
                       }
-                      ezlog("pawn=%d real=%d live=%d level=%p act=%d heap=%d",g_ActorN,realPawnN(),g_ActLive,(void*)g_Level,off_LACT,g_ActSrcN);
+                      ezlog("pawn=%d real=%d live=%d level=%p act=%d heap=%d lobby=%d",g_ActorN,realPawnN(),g_ActLive,(void*)g_Level,off_LACT,g_ActSrcN,lobbyish()?1:0);
                       for(int i=0;i<g_ActorN&&i<6;i++){
                                           const char *cn=cls_name(g_ActorPawns[i]);
                                           ezlog("  pawn[%d] %p cls=%s root=%d cdo=%d",i,(void*)g_ActorPawns[i],cn?cn:"?",g_ActorRoot[i],g_ActorCDO[i]);
@@ -2071,8 +2081,10 @@ jobs:
                                                                                   int nz=offNonZero(off_LOC);
                                                                                   int sn=0; float sp=locSpreadOf(off_LOC,&sn);
                                                                                   int rc=realCarrierN();
-                                                                                  if(nz<4||(rc>=3&&sp<80.f)){
-                                                                                                                                                          ezlog("loc %d zly nz=%d sn=%d sp=%.0f real=%d - szukam dalej",off_LOC,nz,sn,sp,rc);
+                                                                                  bool bad=(nz<3)||(!lobbyish()&&rc>=3&&sp<60.f&&nz<6);
+                                                                                  if(g_EntN>0&&nz>0) bad=false;
+                                                                                  if(bad){
+                                                                                                                                                          ezlog("loc %d zly nz=%d sn=%d sp=%.0f real=%d lobby=%d - szukam dalej",off_LOC,nz,sn,sp,rc,lobbyish()?1:0);
                                                                                                                                                           off_LOC=-1;
                                                                                                                                                           if(!discoverLoc()) ezlog("loc FAIL po slabym");
                                                                                   }
@@ -2101,11 +2113,11 @@ jobs:
                       }
                       g_Ready=(off_LOC>0);
                       g_Fails=g_Ready?0:g_Fails+1;
-                      g_Resolving=false; g_LastErr[0]=0; g_Dry=0; g_ListTime=time(NULL);
+                      g_Resolving=false; g_LastErr[0]=0; g_Dry=0; g_BadT=0; g_ListTime=time(NULL);
                       if(!g_Ready&&g_ActorN==0) strcpy(g_Status,"ladowanie/lobby - czekam na graczy");
                       else if(!g_Ready) strcpy(g_Status,"brak lokalizacji - wejdz do meczu");
                       else if(g_ActorN==0) strcpy(g_Status,"OK - pusto (lobby)");
-                      else if(realPawnN()==0) strcpy(g_Status,"lobby/CDO - rysuje szablony");
+                      else if(realPawnN()==0) strcpy(g_Status,"lobby - brak realnych, szablony");
                       else if(!listHasReal()) strcpy(g_Status,"OK - lobby, wejdz do meczu");
                       else if(g_NZ<1) strcpy(g_Status,"OK - brak lokalizacji");
                       else if(off_CAM<0) strcpy(g_Status,"OK - bez kamery");
@@ -2143,6 +2155,11 @@ jobs:
                       CGContextMoveToPoint(c,cx-3,cy);CGContextAddLineToPoint(c,cx+3,cy);
                       CGContextMoveToPoint(c,cx,cy-3);CGContextAddLineToPoint(c,cx,cy+3);
                       CGContextStrokePath(c);
+                      if(g_EntN==0){
+                                          NSString *t=(off_LOC>0)?@"0 ENT":@"NO LOC";
+                                          UIColor *tc=(off_LOC>0)?UIColor.systemYellowColor:UIColor.systemRedColor;
+                                          [t drawAtPoint:CGPointMake(cx+14,cy+10) withAttributes:@{NSFontAttributeName:[UIFont boldSystemFontOfSize:10],NSForegroundColorAttributeName:tc}];
+                      }
                       for(int i=0;i<g_EntN;i++){
                                           Ent *e=&g_Ents[i];
                                           UIColor *co=e->d<150?UIColor.greenColor:(e->d<300?UIColor.yellowColor:UIColor.redColor);
@@ -2345,14 +2362,19 @@ jobs:
                       int nz=offNonZero(off_LOC);
                       int rc=realCarrierN();
                       g_NZ=nz;
-                      bool badLoc=(nz<1)||(rc>=3&&sp<100.f)||(n==0&&rc>3&&sn>2);
+                      bool lb=lobbyish();
+                      bool badLoc=(nz<1)||(!lb&&rc>=3&&sp<60.f&&nz<6);
+                      if(g_EntN>0&&nz>0) badLoc=false;
                       if(g_ActorN>0&&badLoc){
-                                                                                  if(!g_Resolving&&time(NULL)-g_LastTry>4){
-                                                                                                                                                          off_LOC=-1; off_ROOT=-1; g_LocN=0; dropLoc();
-                                                                                                                                                          ezlog("loc zly n=%d nz=%d sn=%d sp=%.0f real=%d - reset",n,nz,sn,sp,rc);
-                                                                                                                                                          dispatch_async(dispatch_get_global_queue(0,0),^{resolve();});
+                                                                                  if(++g_BadT>=3){
+                                                                                                                                                          g_BadT=0;
+                                                                                                                                                          if(!g_Resolving&&time(NULL)-g_LastTry>4){
+                                                                                                                                                                                                                  off_LOC=-1; off_ROOT=-1; g_LocN=0; dropLoc();
+                                                                                                                                                                                                                  ezlog("loc zly n=%d nz=%d sn=%d sp=%.0f real=%d lobby=%d - reset",n,nz,sn,sp,rc,lb?1:0);
+                                                                                                                                                                                                                  dispatch_async(dispatch_get_global_queue(0,0),^{resolve();});
+                                                                                                                                                          }
                                                                                   }
-                      }
+                      } else g_BadT=0;
                       uint64_t best=0;
                       float bd=1e9f;
                       float H=g_Bounds.size.height>1?g_Bounds.size.height:UIScreen.mainScreen.bounds.size.height;
@@ -2403,7 +2425,7 @@ jobs:
                       g_Target=best;
                       if(best) g_TgtDist=bd;
                       if(g_EntN&&!g_FirstBox){g_FirstBox=true;ezlog("PIERWSZY BOX: %d ent",g_EntN);}
-                      if(g_EntN==0&&++g_Dry>150&&!g_Resolving){
+                      if(g_EntN==0&&++g_Dry>200&&!g_Resolving){
                                                                                   g_Dry=0;
                                                                                   g_CamMgr=0; off_CAM=-1; off_CAMM=-1;
                                                                                   if(nz<1){off_LOC=-1;off_ROOT=-1;g_LocN=0;dropLoc();}
@@ -2433,7 +2455,7 @@ jobs:
           static void selfTest(void){
                       g_STRun++;
                       ezlog("======== SELF TEST #%d ========",g_STRun);
-                      ezlog("build fix74-draw");
+                      ezlog("build fix75-hold");
                       ezlog("1 MEM  init=%d segs=%d heap=%d task=%d",g_MemInit,gSegCount,g_HN,(int)gTask);
                       ezlog("2 OBJ  chunks=%p num=%d stride=0x%X ver=%d/%d layout=%d",gChunks,gNum,gStride,g_VerOK,g_VerTot,g_ObjLayout);
                       ezlog("3 NAME ptr=%p sane=%d bs=%d ls=%d stride=%d",gNames,gNames?NamesSane():0,g_BS,g_LS,g_NStride);
@@ -2450,7 +2472,7 @@ jobs:
                       actorsFromHeap(10);
                       int hreal=0,hpawns=0;
                       for(int i=0;i<g_ActSrcN;i++){ if(!is_cdo(g_ActSrc[i])) hreal++; if(isPawnObj(g_ActSrc[i])) hpawns++; }
-                      ezlog("4 SCAN named=%d pawnish=%d actors=%d heap=%d heapReal=%d heapPawns=%d live=%d real=%d cdoOnly=%d",named,pawnish,g_ActorN,g_ActSrcN,hreal,hpawns,g_ActLive,realPawnExists(),g_ActorN&&!realPawnExists());
+                      ezlog("4 SCAN named=%d pawnish=%d actors=%d heap=%d heapReal=%d heapPawns=%d live=%d real=%d cdoOnly=%d lobby=%d",named,pawnish,g_ActorN,g_ActSrcN,hreal,hpawns,g_ActLive,realPawnN(),g_ActorN&&!realPawnExists(),lobbyish()?1:0);
                       for(int i=0;i<g_ActorN&&i<12;i++){
                                                                                   const char *c=cls_name(g_ActorPawns[i]);
                                                                                   FVector l=PLocP(g_ActorPawns[i]);
@@ -2492,8 +2514,9 @@ jobs:
                       if(!g_MemInit) v="FAIL: brak pamieci";
                       else if(!gChunks||gNum<0x200) v="FAIL: GObjects nie znalezione";
                       else if(!gNames) v="FAIL: GNames nie znalezione";
+                      else if(off_LOC>0&&g_EntN>0) v="OK - rysuje (lobby/match)";
+                      else if(off_LOC>0) v="OK - offset jest, 0 celow (obroc sie)";
                       else if(g_ActorN==0) v="LOBBY/LADOWANIE: zero pawnow - wejdz do meczu";
-                      else if(realPawnN()==0) v="CDO-ONLY: rysuje szablony, wejdz do meczu";
                       else if(!g_Pawn) v="FAIL: brak local pawna - Reload";
                       else if(off_LOC<0||nzA<1) v="FAIL: brak offsetu lokalizacji (patrz 6b)";
                       else if(!cv) v="FAIL: brak kamery - Reload";
@@ -2639,10 +2662,10 @@ jobs:
                       [fb addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragFab:)]];
                       [g_Root addSubview:fb];
                       LoadPos(@"ez.fab",fb);
-                      g_Hud=[[UILabel alloc] initWithFrame:CGRectMake(12,132,330,66)];
+                      g_Hud=[[UILabel alloc] initWithFrame:CGRectMake(12,132,330,80)];
                       g_Hud.font=[UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightBold];
                       g_Hud.textColor=UIColor.systemGreenColor;
-                      g_Hud.numberOfLines=6;
+                      g_Hud.numberOfLines=7;
                       g_Hud.userInteractionEnabled=NO;
                       g_Hud.backgroundColor=[UIColor colorWithWhite:0 alpha:0.35];
                       [g_Root addSubview:g_Hud];
@@ -2663,7 +2686,7 @@ jobs:
                       [g_Panel addSubview:hd];
                       [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
                       UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                      t.text=@"EZFN 12.61.0 fix74-draw";
+                      t.text=@"EZFN 12.61.0 fix75-hold";
                       t.textColor=UIColor.whiteColor;
                       t.font=[UIFont boldSystemFontOfSize:15];
                       t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
@@ -2880,6 +2903,7 @@ jobs:
                       g_FirstBox=false;
                       g_ProbeN=0;
                       g_LastSelfChk=0;
+                      g_BadT=0;
                       Drop();
                       g_EntN=0;
                       dropAnchor();
@@ -2928,11 +2952,18 @@ jobs:
                                           if(off_LOC<0) strcpy(locs,"-"); else snprintf(locs,sizeof(locs),"0x%X",off_LOC);
                                           char rots[16];
                                           if(off_ROT<0) strcpy(rots,"-"); else snprintf(rots,sizeof(rots),"%d",off_ROT);
-                                          char srcs[8];
+                                          char srcs[16];
                                           if(g_ActHeap) strcpy(srcs,"heap"); else if(off_LACT>0) strcpy(srcs,"level"); else strcpy(srcs,"-");
-                                          g_Hud.text=[NSString stringWithFormat:@"P %d  R %d  L %d  E %d\nSRC %s  HEAP %d  LOC %s\nCAM %s  NZ %d  ROT %s\nOBJ %d  VER %d/%d  CAR %d",
-                                                                                                      g_ActorN,realPawnN(),g_ActLive,g_EntN,srcs,g_ActSrcN,locs,cs,g_NZ,rots,gNum,g_VerOK,g_VerTot,g_CarrierN];
-                                          g_Hud.textColor=(g_NZ>=1&&g_EntN)?UIColor.systemGreenColor:(g_NZ<1?UIColor.systemRedColor:UIColor.systemYellowColor);
+                                          if(lobbyish()) strcat(srcs," LOBBY");
+                                          const char *verdict;
+                                          if(off_LOC>0&&g_EntN>0) verdict="RYS OK";
+                                          else if(off_LOC>0) verdict="RYS 0 - obroc sie";
+                                          else verdict="BRAK LOC";
+                                          g_Hud.text=[NSString stringWithFormat:@"%@\nP %d  R %d  L %d  E %d\nSRC %s  HEAP %d  LOC %s\nCAM %s  NZ %d  ROT %s\nOBJ %d  VER %d/%d  CAR %d",
+                                                                                                      verdict,g_ActorN,realPawnN(),g_ActLive,g_EntN,srcs,g_ActSrcN,locs,cs,g_NZ,rots,gNum,g_VerOK,g_VerTot,g_CarrierN];
+                                          if(off_LOC>0&&g_EntN>0) g_Hud.textColor=UIColor.systemGreenColor;
+                                          else if(off_LOC>0) g_Hud.textColor=UIColor.systemYellowColor;
+                                          else g_Hud.textColor=UIColor.systemRedColor;
                                           g_Hud.hidden=!g_Cfg.hud;
                       }
           }
