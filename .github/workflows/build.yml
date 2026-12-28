@@ -1165,8 +1165,8 @@ jobs:
                       off_LOC=bLo;
                       if(off_ROOT>0) recomputeRoots();
                       ezlog("rootloc ro=%d lo=0x%X sane=%d dc=%d sp=%.0f cam=%d",bRo,bLo,bSane,bDc,bSp,bCam?1:0);
-                      saveLoc(off_LOC,off_ROOT>0?off_ROOT:-1);
-                      saveProg();
+                  // saveLoc(off_LOC,off_ROOT>0?off_ROOT:-1);
+                  // saveProg();
                       return true;
           }
           static int32_t rootProbe(uint64_t p){
