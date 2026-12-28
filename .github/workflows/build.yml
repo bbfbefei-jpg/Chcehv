@@ -2754,7 +2754,9 @@ jobs:
                       if(g_ActorN>0&&badLoc){
                                               if(++g_BadT>=4){
                                                                       g_BadT=0;
-                                                                      if(!g_Resolving&&time()-g_LastTry>4){
+                                                                      if(!g_Resolving&& 
+           if(!g_Resolving&&
+           time(NULL)-g_LastTry>4){
                                                                                                               off_LOC=-1;off_ROOT=-1;dropLoc();
                                                                                                               ezlog("loc zly n=%d nz=%d mg=%.0f dc=%d sn=%d sp=%.0f fr=%d real=%d - reset",n,nz,mg,dc,sn,sp,fr,rc);
                                                                                                               dispatch_async(dispatch_get_global_queue(0,0),^{resolve();});
