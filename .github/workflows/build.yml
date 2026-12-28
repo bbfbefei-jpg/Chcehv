@@ -2978,7 +2978,7 @@ jobs:
                       [self row:@"Box" tag:1 bind:&g_Cfg.box y:&y];
                       [self row:@"Nick" tag:2 bind:&g_Cfg.name y:&y];
                       [self row:@"Dystans" tag:3 bind:&g_Cfg.dist y:&y];
-                      [self row:"Linie" tag:5 bind:&g_Cfg.line y:&y];
+                      [self row:@"Linie" tag:5 bind:&g_Cfg.line y:&y];
                       [self row:@"HUD" tag:6 bind:&g_Cfg.hud y:&y];
                       [self row:@"PODGLAD (menu)" tag:7 bind:&g_Cfg.preview y:&y];
                       [self row:@"Osie (debug)" tag:8 bind:&g_Cfg.axis y:&y];
