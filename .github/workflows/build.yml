@@ -58,6 +58,10 @@ jobs:
           enum{SK_IMAGE=0,SK_HEAP=1};
           enum{CAM_NONE=0,CAM_CACHE=1,CAM_SYNTH=2,CAM_ACTOR=3,CAM_WEAK=4};
           static int g_CamSrc=CAM_NONE;
+                  static uintptr_t* gChunks = nullptr;
+          static int gNum = 0;
+          static int gStride = 0x10;
+
           static bool g_FirstBox=false,g_Ready=false,g_Resolving=false,g_MemInit=false,g_ImgDone=false,g_PClp=false,g_PCWeak=false,g_Refreshing=false,g_ProgLoaded=false;
           static int g_ProgStage=0;
           static volatile bool g_Force=false;
