@@ -1215,8 +1215,9 @@ jobs:
                       if(best) ezlog("anchor2 %p d=%.0f",(void*)best,bd);
                       return best;
           }
-          static float locScore(int off) { return off > 0 ? 1.0f : -1e9f; }
-          static bool locAccept(int off) { if (off <= 0) return false; off_LOC = off; return true; }
+          static float locScore(int32_t o);
+          static bool locAccept(int32_t o);
+
 
           static bool locDirect(void){
                       if(!g_Pawn||g_CarrierN<1) return false;
