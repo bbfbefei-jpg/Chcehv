@@ -52,7 +52,7 @@ jobs:
           static uint64_t g_LP=0,g_CamMgr=0,g_LocalPS=0,g_BestCh=0,g_GObjAddr=0;
           static int g_ReadFails=0,g_Fails=0,g_ObjTries=0,g_VerOK=0,g_VerTot=0,g_BestSc=0,g_BestSt=0,g_EntN=0,g_Dry=0,g_CamBad=0,g_ObjLayout=0,g_ActorN=0,g_LocN=0,g_FarN=0;
           static time_t g_LastTry=0,g_IdxTime=0,g_RotLog=0,g_PawnTime=0,g_ListTime=0;
-          static char g_Status[96]="start",g_LastErr[96]="",g_Info[96]="";
+          static char g_Status[96]="start",g_LastErr[96]="",g_Info[128]="";
           static vm_map_t gTask=MACH_PORT_NULL;
           static FILE *gLog=nullptr;
           static UIView *g_Root=nullptr,*g_Panel=nullptr,*g_Fab=nullptr,*g_Esp=nullptr,*g_LogV=nullptr;
@@ -513,6 +513,23 @@ jobs:
                           FVector v2=r<FVector>(p+off_LOC);
                           if(locSane(v2)) return v2;
                           return FVector(1e9f,1e9f,1e9f);
+          }
+          static float locSpreadOf(int32_t off,int *sane){
+                          *sane=0;
+                          if(off<0||!g_ActorN) return 0.f;
+                          FVector v[8]; int n=0;
+                          for(int i=0;i<g_ActorN&&n<8;i++){
+                                          uint64_t p=g_ActorPawns[i];
+                                          int32_t ro=g_ActorRoot[i]; if(ro<0) ro=off_ROOT;
+                                          uint64_t rt=ro>=0?r<uint64_t>(p+ro):0;
+                                          FVector x=rt>0x10000?r<FVector>(rt+off):r<FVector>(p+off);
+                                          if(!locSane(x)) continue;
+                                          v[n++]=x;
+                          }
+                          *sane=n;
+                          float mx=0;
+                          for(int i=0;i<n;i++) for(int k=i+1;k<n;k++){float d=(v[i]-v[k]).len(); if(d>mx) mx=d;}
+                          return mx;
           }
           static const int32_t ROOT_SEEDS[]={0x130,0x128,0x138,0x140,0x148,0x150,0x120,0x158,0x160,0x168,0x170,0x178,0x180,0x188,0x190,0x1A8,0x1B0,0x1B8,0x1C0};
           static void saveRoot(int32_t off){
@@ -1355,15 +1372,11 @@ jobs:
                           if(l<=0||rt<=0) return false;
                           int32_t po=off_LOC,pr=off_ROOT;
                           off_LOC=l; off_ROOT=rt;
-                          int sane=0; FVector first; bool hf=false; float sp=0;
-                          for(int i=0;i<g_ActorN&&i<12;i++){
-                                          int32_t ro=g_ActorRoot[i]; if(ro<0) ro=off_ROOT; if(ro<0) continue;
-                                          uint64_t rt2=r<uint64_t>(g_ActorPawns[i]+ro); if(rt2<0x10000) continue;
-                                          FVector v=r<FVector>(rt2+l);
-                                          if(!locSane(v)) continue;
-                                          sane++;
-                                          if(!hf){first=v;hf=true;}
-                                          else {float dd=(v-first).len(); if(dd>sp) sp=dd;}
+                          int sn=0; float sp=locSpreadOf(l,&sn);
+                          if(sn<2||sp<120.f){
+                                          ezlog("cache loc zly sn=%d sp=%.0f",sn,sp);
+                                          off_LOC=po; off_ROOT=pr;
+                                          return false;
                           }
                           bool lok=true;
                           if(g_Pawn){
@@ -1373,12 +1386,11 @@ jobs:
                                           FVector cam;
                                           if(!locSane(pv)||(camLocFresh(&cam,nullptr)&&(pv-cam).len()>250.f)) lok=false;
                           }
-                          if(sane>=2&&lok){ezlog("loc z cache %d",l);return true;}
-                          ezlog("cache loc zly %d sane %d",l,sane);
+                          if(lok){ezlog("loc z cache %d sp=%.0f",l,sp);return true;}
                           off_LOC=po; off_ROOT=pr;
                           return false;
           }
-          static const int32_t LOC_SEEDS[]={0x620,0x610,0x630,0x600,0x5F0,0x640,0x5E0,0x650,0x548,0x550,0x4FC,0x500,0x508,0x520,0x530,0x540,0x4E0,0x4D0,0x4C0,0x280,0x260,0x240,0x220,0x210,0x208,0x200,0x1F8,0x1F0};
+          static const int32_t LOC_SEEDS[]={0x620,0x610,0x630,0x600,0x5F0,0x640,0x5E0,0x650,0x548,0x550,0x4FC,0x500,0x508,0x520,0x530,0x540,0x4E0,0x4D0,0x4C0,0x280,0x260,0x240,0x220,0x210,0x208,0x200,0x1F8,0x1F0,0x1E8,0x1E0,0x1D8,0x1D0,0x1C8,0x1C0,0x1B8,0x1B0,0x1A8,0x1A0,0x198,0x190,0x188,0x180,0x178,0x170,0x168,0x160,0x158,0x150};
           static bool locStable(uint64_t actor,int32_t ro,int32_t o,FVector *out){
                           uint64_t rt=r<uint64_t>(actor+ro);
                           if(rt<0x10000) return false;
@@ -1419,19 +1431,14 @@ jobs:
                           auto accept=[&](int32_t o)->bool{
                                           if(!locStableAt(o)) return false;
                                           if(haveCam&&!locNearCam(o,250.f)) return false;
-                                          int good=0;
-                                          for(int k=0;k<g_ActorN&&k<8;k++){
-                                                          if(g_ActorPawns[k]==g_Pawn) continue;
-                                                          int32_t ro=g_ActorRoot[k]; if(ro<0) continue;
-                                                          FVector v;
-                                                          if(locStable(g_ActorPawns[k],ro,o,&v)) good++;
-                                          }
-                                          if(good<1&&g_ActorN>2) return false;
+                                          int sn=0; float sp=locSpreadOf(o,&sn);
+                                          if(sn>=2&&sp<120.f) return false;
                                           off_LOC=o;
                                           if(off_ROOT<0)
                                                           for(int i=0;i<g_ActorN;i++) if(g_ActorRoot[i]>0){off_ROOT=g_ActorRoot[i];break;}
                                           saveLoc(off_LOC,off_ROOT);
                                           g_LocN=g_ActorN;
+                                          ezlog("loc OK %d sn=%d sp=%.0f",o,sn,sp);
                                           return true;
                           };
                           int32_t lc=locFromCam();
@@ -1707,10 +1714,13 @@ jobs:
                           if(off_LACT<0&&g_Level) off_LACT=find_actor_arr(g_Level);
                           strcpy(g_Status,"lokalizacja");
                           if(off_LOC<0){ if(!discoverLoc()) ezlog("loc FAIL"); }
-                          else if(g_ActorN>=2&&sanePawns()*2<g_ActorN){
-                                          int old=off_LOC;
-                                          off_LOC=-1; off_ROOT=-1; g_LocN=0;
-                                          if(!discoverLoc()){off_LOC=old;}
+                          else {
+                                          int sn=0; float sp=locSpreadOf(off_LOC,&sn);
+                                          if(sn>=2&&sp<120.f){
+                                                          ezlog("loc %d plaskie sp=%.0f - szukam dalej",off_LOC,sp);
+                                                          off_LOC=-1;
+                                                          if(!discoverLoc()) ezlog("loc FAIL po plaskim");
+                                          }
                           }
                           if(off_LOC>=0&&camLoc()&&g_Pawn){
                                           FVector pl=PLocP(g_Pawn),c2;
@@ -1752,7 +1762,10 @@ jobs:
                                           }
                           }
                           if(off_LOC>0&&off_ROOT>0) saveLoc(off_LOC,off_ROOT);
-                          ezlog("off LPC=%d cam=%d rot=%d psp=%d psn=%d root=%d loc=%d act=%d pawns=%d sane=%d",off_LPC,off_CAM,off_ROT,off_PSP,off_PSN,off_ROOT,off_LOC,off_LACT,g_ActorN,sanePawns());
+                          {
+                                          int sn=0; float sp=locSpreadOf(off_LOC,&sn);
+                                          ezlog("off LPC=%d cam=%d rot=%d psp=%d psn=%d root=%d loc=%d act=%d pawns=%d sane=%d sp=%.0f",off_LPC,off_CAM,off_ROT,off_PSP,off_PSN,off_ROOT,off_LOC,off_LACT,g_ActorN,sn,sp);
+                          }
                           g_Ready=true; g_Fails=0; g_Resolving=false; g_LastErr[0]=0; g_Dry=0; g_ListTime=time(NULL);
                           if(g_ActorN==0) strcpy(g_Status,"OK - pusto (lobby)");
                           else if(!listHasReal()) strcpy(g_Status,"OK - lobby, wejdz do meczu");
@@ -1963,17 +1976,20 @@ jobs:
                                           if(np) g_Pawn=np;
                                           g_PawnTime=time(NULL);
                           }
-                          if(g_ActorN>3&&sanePawns()==0&&!g_Resolving&&time(NULL)-g_LastTry>4){
-                                          off_LOC=-1; off_ROOT=-1; g_LocN=0; dropLoc();
-                                          ezlog("brak sane - przeliczam loc");
-                                          dispatch_async(dispatch_get_global_queue(0,0),^{resolve();});
-                          }
                           if(!Cam()){snprintf(g_Info,sizeof(g_Info),"brak kamery p=%d",g_ActorN);return;}
                           if(!g_CL.ok()) return;
                           fixRotation();
                           uint64_t ls[256],st[256];
                           int n=0;
                           Collect(ls,st,&n);
+                          int sn=0; float sp=locSpreadOf(off_LOC,&sn);
+                          if((n==0&&g_ActorN>3&&sn>2)||(sn>=2&&sp<120.f)){
+                                          if(!g_Resolving&&time(NULL)-g_LastTry>3){
+                                                          off_LOC=-1; off_ROOT=-1; g_LocN=0; dropLoc();
+                                                          ezlog("loc plaskie n=%d sn=%d sp=%.0f - reset",n,sn,sp);
+                                                          dispatch_async(dispatch_get_global_queue(0,0),^{resolve();});
+                                          }
+                          }
                           uint64_t best=0;
                           float bd=1e9f;
                           float H=g_Bounds.size.height>1?g_Bounds.size.height:UIScreen.mainScreen.bounds.size.height;
@@ -2025,13 +2041,13 @@ jobs:
                           if(g_EntN==0&&++g_Dry>150&&!g_Resolving){
                                           g_Dry=0;
                                           g_CamMgr=0; off_CAM=-1; off_CAMM=-1;
-                                          if(sanePawns()<3){off_LOC=-1;off_ROOT=-1;g_LocN=0;dropLoc();}
-                                          ezlog("ESP puste - heal prj=%d far=%d",prj,far);
+                                          if(sn<3){off_LOC=-1;off_ROOT=-1;g_LocN=0;dropLoc();}
+                                          ezlog("ESP puste - heal n=%d prj=%d far=%d sn=%d sp=%.0f",n,prj,far,sn,sp);
                                           dispatch_async(dispatch_get_global_queue(0,0),^{resolve();});
                           } else if(g_EntN>0) g_Dry=0;
                           float cd=-1;
                           if(g_Pawn){FVector pl=PLocP(g_Pawn);if(locSane(pl)) cd=(pl-g_CL).len();}
-                          snprintf(g_Info,sizeof(g_Info),"p=%d ent=%d prj=%d far=%d sane=%d cam=%.0f rot=%d",g_ActorN,g_EntN,prj,far,sanePawns(),cd,off_ROT);
+                          snprintf(g_Info,sizeof(g_Info),"p=%d n=%d ent=%d prj=%d far=%d sane=%d sp=%.0f cam=%.0f",g_ActorN,n,g_EntN,prj,far,sn,sp,cd);
                           if(g_Cfg.aim&&best&&(!g_Panel||g_Panel.hidden)){
                                           FVector ap=AimPt(best);
                                           if(locSane(ap)){
@@ -2201,7 +2217,7 @@ jobs:
                           [g_Panel addSubview:hd];
                           [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
                           UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                          t.text=@"EZFN 12.61.0 fix62";
+                          t.text=@"EZFN 12.61.0 fix63";
                           t.textColor=UIColor.whiteColor;
                           t.font=[UIFont boldSystemFontOfSize:15];
                           t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
