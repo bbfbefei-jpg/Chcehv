@@ -2455,7 +2455,7 @@ jobs:
           static void selfTest(void){
                       g_STRun++;
                       ezlog("======== SELF TEST #%d ========",g_STRun);
-                      ezlog("build fix75-hold");
+                      ezlog("build fix76-crash");
                       ezlog("1 MEM  init=%d segs=%d heap=%d task=%d",g_MemInit,gSegCount,g_HN,(int)gTask);
                       ezlog("2 OBJ  chunks=%p num=%d stride=0x%X ver=%d/%d layout=%d",gChunks,gNum,gStride,g_VerOK,g_VerTot,g_ObjLayout);
                       ezlog("3 NAME ptr=%p sane=%d bs=%d ls=%d stride=%d",gNames,gNames?NamesSane():0,g_BS,g_LS,g_NStride);
@@ -2686,7 +2686,7 @@ jobs:
                       [g_Panel addSubview:hd];
                       [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
                       UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                      t.text=@"EZFN 12.61.0 fix75-hold";
+                      t.text=@"EZFN 12.61.0 fix76-crash";
                       t.textColor=UIColor.whiteColor;
                       t.font=[UIFont boldSystemFontOfSize:15];
                       t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
@@ -2937,14 +2937,16 @@ jobs:
           +(void)tick {
                       if(g_Esp) [g_Esp setNeedsDisplay];
                       if(off_LOC>0) Tick();
-                      g_St.text=[NSString stringWithUTF8String:g_Status];
-                      g_St.textColor=g_Ready?UIColor.systemGreenColor:UIColor.systemYellowColor;
-                      if(g_LastErr[0]){
-                                          g_Err.text=[NSString stringWithUTF8String:g_LastErr];
-                                          g_Err.textColor=UIColor.systemRedColor;
-                      } else {
-                                          g_Err.text=[NSString stringWithUTF8String:g_Info];
-                                          g_Err.textColor=UIColor.darkGrayColor;
+                      if(g_St) g_St.text=[NSString stringWithUTF8String:g_Status];
+                      if(g_St) g_St.textColor=g_Ready?UIColor.systemGreenColor:UIColor.systemYellowColor;
+                      if(g_Err){
+                                          if(g_LastErr[0]){
+                                                                                  g_Err.text=[NSString stringWithUTF8String:g_LastErr];
+                                                                                  g_Err.textColor=UIColor.systemRedColor;
+                                          } else {
+                                                                                  g_Err.text=[NSString stringWithUTF8String:g_Info];
+                                                                                  g_Err.textColor=UIColor.darkGrayColor;
+                                          }
                       }
                       if(g_Hud){
                                           const char *cs=g_CamSrc==CAM_CACHE?"CACHE":(g_CamSrc==CAM_SYNTH?"SYNTH":(g_CamSrc==CAM_ACTOR?"ACTOR":(g_CamSrc==CAM_WEAK?"WEAK":"NONE")));
@@ -2952,14 +2954,14 @@ jobs:
                                           if(off_LOC<0) strcpy(locs,"-"); else snprintf(locs,sizeof(locs),"0x%X",off_LOC);
                                           char rots[16];
                                           if(off_ROT<0) strcpy(rots,"-"); else snprintf(rots,sizeof(rots),"%d",off_ROT);
-                                          char srcs[16];
+                                          char srcs[24];
                                           if(g_ActHeap) strcpy(srcs,"heap"); else if(off_LACT>0) strcpy(srcs,"level"); else strcpy(srcs,"-");
                                           if(lobbyish()) strcat(srcs," LOBBY");
                                           const char *verdict;
                                           if(off_LOC>0&&g_EntN>0) verdict="RYS OK";
                                           else if(off_LOC>0) verdict="RYS 0 - obroc sie";
                                           else verdict="BRAK LOC";
-                                          g_Hud.text=[NSString stringWithFormat:@"%@\nP %d  R %d  L %d  E %d\nSRC %s  HEAP %d  LOC %s\nCAM %s  NZ %d  ROT %s\nOBJ %d  VER %d/%d  CAR %d",
+                                          g_Hud.text=[NSString stringWithFormat:@"%s\nP %d  R %d  L %d  E %d\nSRC %s  HEAP %d  LOC %s\nCAM %s  NZ %d  ROT %s\nOBJ %d  VER %d/%d  CAR %d",
                                                                                                       verdict,g_ActorN,realPawnN(),g_ActLive,g_EntN,srcs,g_ActSrcN,locs,cs,g_NZ,rots,gNum,g_VerOK,g_VerTot,g_CarrierN];
                                           if(off_LOC>0&&g_EntN>0) g_Hud.textColor=UIColor.systemGreenColor;
                                           else if(off_LOC>0) g_Hud.textColor=UIColor.systemYellowColor;
