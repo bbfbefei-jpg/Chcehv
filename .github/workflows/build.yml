@@ -1,4 +1,4 @@
-name: build fix88-selfloc
+name: build fix89-selfloc
 on: [push, workflow_dispatch]
 
 permissions:
@@ -90,6 +90,7 @@ jobs:
           static bool camVec(FVector *out,FRotator *rot,float *fov);
           static uint64_t camLoc(void);
           static void resolveCam(void);
+          static int locFront(int32_t off);
           static void ezlog(const char *fmt,...){
                       if(!gLog){char p[512];snprintf(p,sizeof(p),"%s/ezmenu.log",NSTemporaryDirectory().UTF8String);struct stat st;if(!stat(p,&st)&&st.st_size>262144) unlink(p);gLog=fopen(p,"a");if(!gLog) return;}
                       va_list ap;va_start(ap,fmt);vfprintf(gLog,fmt,ap);va_end(ap);fputc(10,gLog);fflush(gLog);
@@ -128,7 +129,7 @@ jobs:
                                   struct load_command *lc=(struct load_command*)c;
                                   if(!lc->cmdsize) break;
                                   if(lc->cmd==LC_SEGMENT_64){struct segment_command_64 *sc=(struct segment_command_64*)lc;
-                                                      if(sc->vmsize&&!strncmp(sc->segname,"__DATA",6)&&(sc->initprot&VM_PROT_READ)) add_seg(sc->vmaddr+sl,sc->vmaddr+sl+sc->vmsize,SK_IMAGE);}
+                                                          if(sc->vmsize&&!strncmp(sc->segname,"__DATA",6)&&(sc->initprot&VM_PROT_READ)) add_seg(sc->vmaddr+sl,sc->vmaddr+sl+sc->vmsize,SK_IMAGE);}
                                   c+=lc->cmdsize;
                       }
           }
@@ -263,9 +264,9 @@ jobs:
                                   read_soft(a,b,l);
                                   size_t lm=l&~(size_t)7;
                                   for(size_t o=0;o<lm;o+=8){
-                                                uint64_t v=*(uint64_t*)(b+o);
-                                                if(v<0x10000||(v&7)||!HeapHas(v)) continue;
-                                                if(TryPoolPtr(v,dl)){free(b);return true;}
+                                              uint64_t v=*(uint64_t*)(b+o);
+                                              if(v<0x10000||(v&7)||!HeapHas(v)) continue;
+                                              if(TryPoolPtr(v,dl)){free(b);return true;}
                                   }
                       }
                       free(b);return false;
@@ -299,18 +300,18 @@ jobs:
                       for(int k=0;k<g_OrderN;k++){
                                   int i=g_Order[k];
                                   for(uint64_t a=gSegs[i].s;a+0x40<gSegs[i].e;a+=CH){
-                                                if(time(NULL)>dl){free(b);return false;}
-                                                size_t l=(size_t)((gSegs[i].e-a)<CH?(gSegs[i].e-a):CH);
-                                                if(l<0x40) break;
-                                                read_soft(a,b,l);
-                                                size_t lm=l&~(size_t)7;
-                                                for(size_t o=0;o+8<=lm;o+=8){
-                                                                      uint64_t v=*(uint64_t*)(b+o);
-                                                                      if(v&7) continue;
-                                                                      if(!HeapHas(v)) continue;
-                                                                      if(!nameBlockAt(v)) continue;
-                                                                      if(TrySlot(a+o)){free(b);return true;}
-                                                }
+                                              if(time(NULL)>dl){free(b);return false;}
+                                              size_t l=(size_t)((gSegs[i].e-a)<CH?(gSegs[i].e-a):CH);
+                                              if(l<0x40) break;
+                                              read_soft(a,b,l);
+                                              size_t lm=l&~(size_t)7;
+                                              for(size_t o=0;o+8<=lm;o+=8){
+                                                                  uint64_t v=*(uint64_t*)(b+o);
+                                                                  if(v&7) continue;
+                                                                  if(!HeapHas(v)) continue;
+                                                                  if(!nameBlockAt(v)) continue;
+                                                                  if(TrySlot(a+o)){free(b);return true;}
+                                              }
                                   }
                       }
                       free(b);return false;
@@ -323,16 +324,16 @@ jobs:
                       for(int k=0;k<g_OrderN;k++){
                                   int i=g_Order[k];
                                   for(uint64_t a=gSegs[i].s;a+0x40<gSegs[i].e;a+=CH){
-                                                if(time(NULL)>dl){free(b);return false;}
-                                                size_t l=(size_t)((gSegs[i].e-a)<CH?(gSegs[i].e-a):CH);
-                                                read_soft(a,b,l);
-                                                size_t lm=l&~(size_t)7;
-                                                for(size_t o=0;o+8<=lm;o+=8){
-                                                                      uint64_t v=*(uint64_t*)(b+o);
-                                                                      if(v&7) continue;
-                                                                      if(!HeapHas(v)||!IsNone(v)) continue;
-                                                                      if(TrySlot(a+o)){free(b);return true;}
-                                                }
+                                              if(time(NULL)>dl){free(b);return false;}
+                                              size_t l=(size_t)((gSegs[i].e-a)<CH?(gSegs[i].e-a):CH);
+                                              read_soft(a,b,l);
+                                              size_t lm=l&~(size_t)7;
+                                              for(size_t o=0;o+8<=lm;o+=8){
+                                                                  uint64_t v=*(uint64_t*)(b+o);
+                                                                  if(v&7) continue;
+                                                                  if(!HeapHas(v)||!IsNone(v)) continue;
+                                                                  if(TrySlot(a+o)){free(b);return true;}
+                                              }
                                   }
                       }
                       free(b);return false;
@@ -510,18 +511,18 @@ jobs:
                       for(uint32_t off=0x80;off<0xA00;off+=4){
                                   int nz=0,sane=0,near=0,dc=0;FVector f[8];int fn=0;FVector cell[12];
                                   for(int i=0;i<lim;i++){
-                                                uint64_t p=g_Carrier[i];int32_t ro=g_CarrierRoot[i];uint64_t rt=0;
-                                                if(ro>=0){rt=r<uint64_t>(p+ro);if(rt<0x10000||(rt&7)||!HeapHas(rt)) rt=0;}
-                                                FVector v=rt?r<FVector>(rt+off):r<FVector>(p+off);
-                                                if(!v.ok()) continue;
-                                                sane++;
-                                                if(!locSane(v)) continue;
-                                                nz++;
-                                                if(hc&&(v-cam).len()<4000.f) near++;
-                                                if(fn<8) f[fn++]=v;
-                                                bool seen=false;
-                                                for(int k=0;k<dc;k++) if((v-cell[k]).len()<250.f){seen=true;break;}
-                                                if(!seen&&dc<12) cell[dc++]=v;
+                                              uint64_t p=g_Carrier[i];int32_t ro=g_CarrierRoot[i];uint64_t rt=0;
+                                              if(ro>=0){rt=r<uint64_t>(p+ro);if(rt<0x10000||(rt&7)||!HeapHas(rt)) rt=0;}
+                                              FVector v=rt?r<FVector>(rt+off):r<FVector>(p+off);
+                                              if(!v.ok()) continue;
+                                              sane++;
+                                              if(!locSane(v)) continue;
+                                              nz++;
+                                              if(hc&&(v-cam).len()<4000.f) near++;
+                                              if(fn<8) f[fn++]=v;
+                                              bool seen=false;
+                                              for(int k=0;k<dc;k++) if((v-cell[k]).len()<250.f){seen=true;break;}
+                                              if(!seen&&dc<12) cell[dc++]=v;
                                   }
                                   if(nz<1) continue;
                                   if(nz>=4&&dc<2) continue;
@@ -533,10 +534,10 @@ jobs:
                       for(int a=0;a<20&&a<g_ProbeN;a++){
                                   int b=a;
                                   for(int k=a+1;k<g_ProbeN;k++){
-                                                Probe &x=g_Probe[k],&y=g_Probe[b];
-                                                if(x.dc>y.dc) b=k;
-                                                else if(x.dc==y.dc&&x.nz>y.nz) b=k;
-                                                else if(x.dc==y.dc&&x.nz==y.nz&&x.sp>y.sp) b=k;
+                                              Probe &x=g_Probe[k],&y=g_Probe[b];
+                                              if(x.dc>y.dc) b=k;
+                                              else if(x.dc==y.dc&&x.nz>y.nz) b=k;
+                                              else if(x.dc==y.dc&&x.nz==y.nz&&x.sp>y.sp) b=k;
                                   }
                                   Probe t=g_Probe[a];g_Probe[a]=g_Probe[b];g_Probe[b]=t;
                       }
@@ -618,9 +619,9 @@ jobs:
                                   if(chp<0x10000){i=(ci+1)<<16;continue;}
                                   int32_t cnt=0x10000-off;if(cnt>PER) cnt=PER;
                                   if(mem_read(chp+(uint64_t)off*gStride,buf,(size_t)cnt*gStride)){
-                                                for(int32_t k=0;k<cnt;k++){uint64_t o=*(uint64_t*)(buf+(size_t)k*gStride);if(o<0x10000||(o&7)) continue;fn(o);}
+                                              for(int32_t k=0;k<cnt;k++){uint64_t o=*(uint64_t*)(buf+(size_t)k*gStride);if(o<0x10000||(o&7)) continue;fn(o);}
                                   } else {
-                                                for(int32_t k=0;k<cnt;k++){uint64_t o=r<uint64_t>(chp+(uint64_t)(off+k)*gStride);if(o<0x10000||(o&7)) continue;fn(o);}
+                                              for(int32_t k=0;k<cnt;k++){uint64_t o=r<uint64_t>(chp+(uint64_t)(off+k)*gStride);if(o<0x10000||(o&7)) continue;fn(o);}
                                   }
                                   i+=cnt;
                       }
@@ -651,30 +652,30 @@ jobs:
                       for(int p=0;p<passes;p++){
                                   buildOrder(p?SK_HEAP:SK_IMAGE,0,0xFFFFFFFFULL);
                                   for(int k=0;k<g_OrderN;k++){
-                                                int i=g_Order[k];
-                                                for(uint64_t a=gSegs[i].s;a+0x40<gSegs[i].e;a+=CH){
-                                                                      if(time(NULL)>dl){dumpBest();free(b);return false;}
-                                                                      size_t l=(size_t)((gSegs[i].e-a)<CH?(gSegs[i].e-a):CH);
-                                                                      if(l<0x40) break;
-                                                                      read_soft(a,b,l);
-                                                                      size_t lm=l&~(size_t)7;
-                                                                      for(size_t o=0;o+0x30<=lm;o+=8){
-                                                                                            uint64_t ch=*(uint64_t*)(b+o);
-                                                                                            if(ch<0x10000||(ch&7)) continue;
-                                                                                            static const int pr[3][2]={{8,0x0C},{0x10,0x14},{0x20,0x24}};
-                                                                                            for(int q=0;q<3;q++){
-                                                                                                                  int32_t ne=*(int32_t*)(b+o+pr[q][1]),mc=*(int32_t*)(b+o+pr[q][0]);
-                                                                                                                  if(ne<0x200||mc<1) continue;
-                                                                                                                  if((int64_t)mc*0x10000<(int64_t)ne) continue;
-                                                                                                                  uint64_t c0=r<uint64_t>(ch);
-                                                                                                                  if(c0<0x10000||(c0&0x3F)||!HeapHas(c0)) continue;
-                                                                                                                  if(r<int32_t>(c0+0x0C)!=0) continue;
-                                                                                                                  uint64_t cl0=r<uint64_t>(c0+0x10);
-                                                                                                                  if(cl0<0x10000||(cl0&7)||!HeapHas(cl0)) continue;
-                                                                                                                  if(TryObjects(ch,ne,mc)){free(b);return true;}
-                                                                                            }
-                                                                      }
-                                                }
+                                              int i=g_Order[k];
+                                              for(uint64_t a=gSegs[i].s;a+0x40<gSegs[i].e;a+=CH){
+                                                                  if(time(NULL)>dl){dumpBest();free(b);return false;}
+                                                                  size_t l=(size_t)((gSegs[i].e-a)<CH?(gSegs[i].e-a):CH);
+                                                                  if(l<0x40) break;
+                                                                  read_soft(a,b,l);
+                                                                  size_t lm=l&~(size_t)7;
+                                                                  for(size_t o=0;o+0x30<=lm;o+=8){
+                                                                                      uint64_t ch=*(uint64_t*)(b+o);
+                                                                                      if(ch<0x10000||(ch&7)) continue;
+                                                                                      static const int pr[3][2]={{8,0x0C},{0x10,0x14},{0x20,0x24}};
+                                                                                      for(int q=0;q<3;q++){
+                                                                                                          int32_t ne=*(int32_t*)(b+o+pr[q][1]),mc=*(int32_t*)(b+o+pr[q][0]);
+                                                                                                          if(ne<0x200||mc<1) continue;
+                                                                                                          if((int64_t)mc*0x10000<(int64_t)ne) continue;
+                                                                                                          uint64_t c0=r<uint64_t>(ch);
+                                                                                                          if(c0<0x10000||(c0&0x3F)||!HeapHas(c0)) continue;
+                                                                                                          if(r<int32_t>(c0+0x0C)!=0) continue;
+                                                                                                          uint64_t cl0=r<uint64_t>(c0+0x10);
+                                                                                                          if(cl0<0x10000||(cl0&7)||!HeapHas(cl0)) continue;
+                                                                                                          if(TryObjects(ch,ne,mc)){free(b);return true;}
+                                                                                      }
+                                                                  }
+                                              }
                                   }
                                   g_ImgDone=true;
                       }
@@ -688,26 +689,26 @@ jobs:
                       for(int k=0;k<g_OrderN;k++){
                                   int i=g_Order[k];
                                   for(uint64_t a=gSegs[i].s;a+PG+0x20<gSegs[i].e;a+=PG){
-                                                if(time(NULL)>dl){dumpBest();free(b);return false;}
-                                                if(!mem_read(a,b,PG)) continue;
-                                                for(size_t o=0;o+16<=PG;o+=8){
-                                                                      uint64_t q=*(uint64_t*)(b+o);
-                                                                      if(q&0xFFF||!HeapHas(q)) continue;
-                                                                      uint64_t s=a+o;
-                                                                      uint64_t c0=r<uint64_t>(s);
-                                                                      if(c0<0x10000||(c0&7)) continue;
-                                                                      gChunks=(void**)s;gNum=0x10000;gStride=0x10;
-                                                                      int bs=0,bsc=-1;
-                                                                      for(int t=0;t<4;t++){gStride=STRIDES[t];int sc=strideScore(c0,STRIDES[t],24);if(sc>bsc){bsc=sc;bs=STRIDES[t];}}
-                                                                      if(bsc>g_BestSc){g_BestSc=bsc;g_BestCh=s;g_BestSt=bs;}
-                                                                      if(bsc<10){gChunks=0;continue;}
-                                                                      gStride=bs;
-                                                                      int32_t real=countObjs(s);
-                                                                      if(real<0x200){gChunks=0;continue;}
-                                                                      gNum=real;
-                                                                      if(!VerifyObjects()){gChunks=0;continue;}
-                                                                      free(b);return true;
-                                                }
+                                              if(time(NULL)>dl){dumpBest();free(b);return false;}
+                                              if(!mem_read(a,b,PG)) continue;
+                                              for(size_t o=0;o+16<=PG;o+=8){
+                                                                  uint64_t q=*(uint64_t*)(b+o);
+                                                                  if(q&0xFFF||!HeapHas(q)) continue;
+                                                                  uint64_t s=a+o;
+                                                                  uint64_t c0=r<uint64_t>(s);
+                                                                  if(c0<0x10000||(c0&7)) continue;
+                                                                  gChunks=(void**)s;gNum=0x10000;gStride=0x10;
+                                                                  int bs=0,bsc=-1;
+                                                                  for(int t=0;t<4;t++){gStride=STRIDES[t];int sc=strideScore(c0,STRIDES[t],24);if(sc>bsc){bsc=sc;bs=STRIDES[t];}}
+                                                                  if(bsc>g_BestSc){g_BestSc=bsc;g_BestCh=s;g_BestSt=bs;}
+                                                                  if(bsc<10){gChunks=0;continue;}
+                                                                  gStride=bs;
+                                                                  int32_t real=countObjs(s);
+                                                                  if(real<0x200){gChunks=0;continue;}
+                                                                  gNum=real;
+                                                                  if(!VerifyObjects()){gChunks=0;continue;}
+                                                                  free(b);return true;
+                                              }
                                   }
                       }
                       dumpBest();free(b);return false;
@@ -753,10 +754,10 @@ jobs:
                       if(!gChunks){
                                   strcpy(g_Status,"GObjects");
                                   if(!ObjectsFromSym()){
-                                                if(!FindObjectsGlobal(time(NULL)+120)){
-                                                            gChunks=0;gStride=0x10;
-                                                            if(!FindObjectsChunks(time(NULL)+240)){gChunks=0;gStride=0x10;ezlog("objects FAIL");return false;}
-                                                }
+                                                          if(!FindObjectsGlobal(time(NULL)+120)){
+                                                                                  gChunks=0;gStride=0x10;
+                                                                                  if(!FindObjectsChunks(time(NULL)+240)){gChunks=0;gStride=0x10;ezlog("objects FAIL");return false;}
+                                                          }
                                   }
                                   if(!gChunks||!VerifyObjects()){gChunks=0;gNum=0;gStride=0x10;ezlog("objects FAIL ver");return false;}
                                   ezlog("objects OK n=%d stride=0x%X ver=%d/%d",gNum,gStride,g_VerOK,g_VerTot);
@@ -774,12 +775,12 @@ jobs:
                                   uint32_t n=(mx-base)<0x400?(mx-base):0x400;
                                   if(!mem_read(o+base,b,n)) continue;
                                   for(uint32_t k=0;k+8<=n;k+=8){
-                                                uint64_t p=b[k/8];
-                                                if(p<0x10000||(p&7)) continue;
-                                                uint64_t c=r<uint64_t>(p+0x10);
-                                                if(c<0x10000) continue;
-                                                const char *nm=NameEntry(r<int32_t>(c+0x18));
-                                                if(nm&&strstr(nm,cs)) return (int32_t)(base+k);
+                                                          uint64_t p=b[k/8];
+                                                          if(p<0x10000||(p&7)) continue;
+                                                          uint64_t c=r<uint64_t>(p+0x10);
+                                                          if(c<0x10000) continue;
+                                                          const char *nm=NameEntry(r<int32_t>(c+0x18));
+                                                          if(nm&&strstr(nm,cs)) return (int32_t)(base+k);
                                   }
                       }
                       return -1;
@@ -1050,11 +1051,11 @@ jobs:
                                   uint64_t gi=g_Idx.gi[i];
                                   if(gi<0x10000) continue;
                                   for(uint32_t o=0x20;o<0x300&&n<24;o+=8){
-                                                uint64_t d=r<uint64_t>(gi+o);
-                                                int32_t num=r<int32_t>(gi+o+8),mx=r<int32_t>(gi+o+0xC);
-                                                if(d<0x10000||num<1||num>4||mx<num||mx>8) continue;
-                                                if(!HeapHas(d)) continue;
-                                                for(int k=0;k<num&&n<24;k++) addCand2(cand,csc,coff,&n,r<uint64_t>(d+(uint64_t)k*8),-1,60);
+                                              uint64_t d=r<uint64_t>(gi+o);
+                                              int32_t num=r<int32_t>(gi+o+8),mx=r<int32_t>(gi+o+0xC);
+                                              if(d<0x10000||num<1||num>4||mx<num||mx>8) continue;
+                                              if(!HeapHas(d)) continue;
+                                              for(int k=0;k<num&&n<24;k++) addCand2(cand,csc,coff,&n,r<uint64_t>(d+(uint64_t)k*8),-1,60);
                                   }
                       }
                       for(int i=0;i<g_Idx.pcn&&n<24;i++) addCand2(cand,csc,coff,&n,g_Idx.pc[i],-1,0);
@@ -1110,7 +1111,7 @@ jobs:
                       }
                       return best;
           }
-          /* FIX88: lokalizacja kotwiczona na kamerze (self) */
+          /* FIX89: lokalizacja kotwiczona na kamerze (self) + walidacja kierunkiem */
           static bool compShape(uint64_t c,uint64_t owner){
                       if(c<0x10000||(c&7)||!HeapHas(c)) return false;
                       if(!ObjShape(c)) return false;
@@ -1136,7 +1137,7 @@ jobs:
                                   float d=0,dz=0;
                                   if(!selfWin(v,cam,&d,&dz)) continue;
                                   if(cn<8){cand[cn]=(int32_t)o;sc[cn]=d;cn++;}
-                                  else{int b=0;for(int k=1;k<8;k++) if(sc[k]>sc[b]) b=k;if(d<sc[b]){cand[b]=(int32_t)o;sc[b]=d;}}
+                                  else{int b=0;for(int k=1;k<8;k++) if(sc[k]<sc[b]) b=k;if(d<sc[b]){cand[b]=(int32_t)o;sc[b]=d;}}
                       }
                       for(int a=0;a<cn;a++){
                                   int b=a;
@@ -1191,15 +1192,15 @@ jobs:
                       int32_t bRo=-1,bLo=-1;int bSane=0,bDc=0;float bSp=0,bScore=-1e9f;bool bCam=false;
                       for(int r=0;r<rn;r++){
                                   for(uint32_t lo=0x40;lo<0x800;lo+=4){
-                                                if(time(NULL)>dl&&bLo>0) break;
-                                                int dc=0;float sp=0,selfD=-1,mag=0;
-                                                int sane=pairEval(c,lim,roots[r],(int32_t)lo,&sp,&dc,&selfD,&mag);
-                                                if(sane<3||dc<3||sp<800.f||mag<1000.f) continue;
-                                                if(dc*2<sane) continue;
-                                                bool camOk=!g_HasCam||(selfD>=60.f&&selfD<=900.f);
-                                                if(g_HasCam&&!camOk) continue;
-                                                float sc=(float)dc*1000.f+(float)sane*40.f+(sp<20000.f?sp*0.05f:1000.f)+(camOk?500.f:0.f);
-                                                if(sc>bScore){bScore=sc;bSane=sane;bSp=sp;bDc=dc;bRo=roots[r];bLo=(int32_t)lo;bCam=camOk;}
+                                                          if(time(NULL)>dl&&bLo>0) break;
+                                                          int dc=0;float sp=0,selfD=-1,mag=0;
+                                                          int sane=pairEval(c,lim,roots[r],(int32_t)lo,&sp,&dc,&selfD,&mag);
+                                                          if(sane<3||dc<3||sp<800.f||mag<1000.f) continue;
+                                                          if(dc*2<sane) continue;
+                                                          bool camOk=!g_HasCam||(selfD>=60.f&&selfD<=900.f);
+                                                          if(g_HasCam&&!camOk) continue;
+                                                          float sc=(float)dc*1000.f+(float)sane*40.f+(sp<20000.f?sp*0.05f:1000.f)+(camOk?500.f:0.f);
+                                                          if(sc>bScore){bScore=sc;bSane=sane;bSp=sp;bDc=dc;bRo=roots[r];bLo=(int32_t)lo;bCam=camOk;}
                                   }
                       }
                       if(bLo<=0) return false;
@@ -1216,10 +1217,10 @@ jobs:
                                   if(q<0x10000||(q&7)||!HeapHas(q)) continue;
                                   if(is_cdo(q)||cls_has(q,"Class")) continue;
                                   for(uint32_t v=0x40;v<0x400;v+=4){
-                                                FVector t=r<FVector>(q+v);
-                                                if(!locSane(t)) continue;
-                                                if(fabsf(t.x)<50.f&&fabsf(t.y)<50.f) continue;
-                                                return (int32_t)o;
+                                                          FVector t=r<FVector>(q+v);
+                                                          if(!locSane(t)) continue;
+                                                          if(fabsf(t.x)<50.f&&fabsf(t.y)<50.f) continue;
+                                                          return (int32_t)o;
                                   }
                       }
                       return -1;
@@ -1244,7 +1245,25 @@ jobs:
           }
           static float locScore(int32_t o);
           static bool locAccept(int32_t o);
-
+          static int locFront(int32_t off){
+                      FVector cam;FRotator rot;
+                      if(!camLocFresh(&cam,nullptr)){
+                                  if(!ctrlRot(&rot)) return -1;
+                                  cam=PLocP(g_Pawn);
+                                  if(!locSane(cam)) return -1;
+                      } else if(!povRot(&rot)&&!ctrlRot(&rot)) return -1;
+                      float pr=rot.pitch*(float)M_PI/180,yr=rot.yaw*(float)M_PI/180;
+                      FVector fw(cosf(pr)*cosf(yr),cosf(pr)*sinf(yr),sinf(pr));
+                      int c=0;
+                      for(int i=0;i<g_CarrierN&&i<24;i++){
+                                  if(g_CarrierCDO[i]) continue;
+                                  FVector v;
+                                  if(!actorLocAt(g_Carrier[i],g_CarrierRoot[i],off,&v)) continue;
+                                  FVector d=v-cam;
+                                  if(d.x*fw.x+d.y*fw.y+d.z*fw.z>60.f) c++;
+                      }
+                      return c;
+          }
           static bool locDirect(void){
                       if(!g_Pawn||g_CarrierN<1) return false;
                       if(off_ROOT<0){int32_t rp=rootProbe(g_Pawn);if(rp>0){off_ROOT=rp;ezlog("root probe=%d",rp);}}
@@ -1255,10 +1274,10 @@ jobs:
                       for(int r=0;r<rn&&cn<96;r++){
                                   int before=cn;
                                   for(uint32_t o=0x60;o<0xC00&&cn<96;o+=4){
-                                                FVector v;
-                                                if(!actorLocAt(g_Pawn,rt[r],o,&v)) continue;
-                                                if(fabsf(v.x)<1000.f&&fabsf(v.y)<1000.f) continue;
-                                                cand[cn++]=(int32_t)o;
+                                                          FVector v;
+                                                          if(!actorLocAt(g_Pawn,rt[r],o,&v)) continue;
+                                                          if(fabsf(v.x)<1000.f&&fabsf(v.y)<1000.f) continue;
+                                                          cand[cn++]=(int32_t)o;
                                   }
                                   if(cn>before) break;
                       }
@@ -1376,9 +1395,9 @@ jobs:
                                   int rk=pawnRank(c);
                                   sc+=(rk==0)?20:((rk==2)?10:((rk==1)?-12:0));
                                   if(hc){
-                                                FVector l=PLocP(p);
-                                                if(!locSane(l)) sc-=45;
-                                                else {float d=(l-cam).len();if(d<90) sc+=45;else if(d<350) sc+=22;else if(d<900) sc+=8;else if(d>6000) sc-=35;}
+                                                          FVector l=PLocP(p);
+                                                          if(!locSane(l)) sc-=45;
+                                                          else {float d=(l-cam).len();if(d<90) sc+=45;else if(d<350) sc+=22;else if(d<900) sc+=8;else if(d>6000) sc-=35;}
                                   }
                                   if(sc>bestSc){bestSc=sc;best=p;}
                       }
@@ -1451,24 +1470,24 @@ jobs:
                       if(g_World&&WorldAlive()){
                                   int32_t a=find_ptr(g_World,0x800,"Level");
                                   if(a>=0){
-                                                uint64_t l=r<uint64_t>(g_World+a);
-                                                if(l>0x10000&&!(l&7)&&cls_has(l,"Level")){
-                                                                      g_Level=l;off_WLVL=a;
-                                                                      if(off_LACT<0) off_LACT=find_actor_arr(g_Level);
-                                                                      return true;
-                                                }
+                                                          uint64_t l=r<uint64_t>(g_World+a);
+                                                          if(l>0x10000&&!(l&7)&&cls_has(l,"Level")){
+                                                                                  g_Level=l;off_WLVL=a;
+                                                                                  if(off_LACT<0) off_LACT=find_actor_arr(g_Level);
+                                                                                  return true;
+                                                          }
                                   }
                       }
                       if(!g_Level&&gChunks){
                                   scanObjs([](uint64_t o){
-                                                if(g_Level) return;
-                                                const char *c=cls_name(o);
-                                                if(!c||!strstr(c,"Level")) return;
-                                                if(strstr(c,"Script")||strstr(c,"Streaming")||strstr(c,"Collection")||strstr(c,"Data")||strstr(c,"Settings")) return;
-                                                if(!ObjShape(o)) return;
-                                                int32_t a=find_actor_arr(o);
-                                                g_Level=o;off_LACT=a;off_WLVL=-1;
-                                                ezlog("level global off_LACT=%d",a);
+                                                          if(g_Level) return;
+                                                          const char *c=cls_name(o);
+                                                          if(!c||!strstr(c,"Level")) return;
+                                                          if(strstr(c,"Script")||strstr(c,"Streaming")||strstr(c,"Collection")||strstr(c,"Data")||strstr(c,"Settings")) return;
+                                                          if(!ObjShape(o)) return;
+                                                          int32_t a=find_actor_arr(o);
+                                                          g_Level=o;off_LACT=a;off_WLVL=-1;
+                                                          ezlog("level global off_LACT=%d",a);
                                   },obj_limit(),time(NULL)+15);
                                   if(g_Level) return true;
                       }
@@ -1500,11 +1519,11 @@ jobs:
                                   if(d<0x10000||(d&7)||mx<1||mx>0x100000||num<1||num>mx||!HeapHas(d)) continue;
                                   int ok=0;
                                   for(int i=0;i<8&&i<num;i++){
-                                                uint64_t e=r<uint64_t>(d+(uint64_t)i*8);
-                                                if(e<0x10000||(e&7)||!HeapHas(e)||!ObjShape(e)) continue;
-                                                const char *c=cls_name(e);
-                                                if(c&&strstr(c,"Actor")){ok+=2;continue;}
-                                                if(c) ok++;
+                                                          uint64_t e=r<uint64_t>(d+(uint64_t)i*8);
+                                                          if(e<0x10000||(e&7)||!HeapHas(e)||!ObjShape(e)) continue;
+                                                          const char *c=cls_name(e);
+                                                          if(c&&strstr(c,"Actor")){ok+=2;continue;}
+                                                          if(c) ok++;
                                   }
                                   if(ok>=2) return (int32_t)o;
                       }
@@ -1516,7 +1535,7 @@ jobs:
                                   int rk=pawnRank(cls_name(p))+(cd?10:0);
                                   int j=i-1;
                                   while(j>=0&&(pawnRank(cls_name(g_ActorPawns[j]))+(g_ActorCDO[j]?10:0))>rk){
-                                                g_ActorPawns[j+1]=g_ActorPawns[j];g_ActorRoot[j+1]=g_ActorRoot[j];g_ActorCDO[j+1]=g_ActorCDO[j];j--;
+                                                          g_ActorPawns[j+1]=g_ActorPawns[j];g_ActorRoot[j+1]=g_ActorRoot[j];g_ActorCDO[j+1]=g_ActorCDO[j];j--;
                                   }
                                   g_ActorPawns[j+1]=p;g_ActorRoot[j+1]=ro;g_ActorCDO[j+1]=cd;
                       }
@@ -1573,32 +1592,32 @@ jobs:
                       if(!buf) return;
                       for(int s=0;s<g_HN;s++){
                                   for(uint64_t a=g_HS[s];a+0x10<g_HE[s];a+=(1<<20)){
-                                                if(time(NULL)>dl) goto hdone;
-                                                size_t l=(size_t)((g_HE[s]-a)<(1<<20)?(g_HE[s]-a):(1<<20));
-                                                if(!mem_read(a,buf,l)) continue;
-                                                size_t lm=l&~(size_t)7;
-                                                for(size_t o=0;o+0x10<=lm;o+=8){
-                                                                      uint64_t d=*(uint64_t*)(buf+o);
-                                                                      if(d<0x10000||(d&7)||!HeapHas(d)) continue;
-                                                                      int32_t num=*(int32_t*)(buf+o+8),mx=*(int32_t*)(buf+o+12);
-                                                                      if(num<8||num>mx||mx>0x20000) continue;
-                                                                      int ok=0,pawns=0,real=0,live=0;
-                                                                      int lim=num<48?num:48;
-                                                                      for(int i=0;i<lim;i++){
-                                                                                            uint64_t e=r<uint64_t>(d+(uint64_t)i*8);
-                                                                                            if(e<0x10000||(e&7)||!HeapHas(e)||!ObjShape(e)) continue;
-                                                                                            if(!cls_name(e)) continue;
-                                                                                            ok++;
-                                                                                            if(pawns<4&&isPawnObj(e)) pawns++;
-                                                                                            if(i<8&&!is_cdo(e)) real++;
-                                                                                            if(i<2&&live<2&&outerWorldish(e)) live++;
-                                                                      }
-                                                                      if(ok<8) continue;
-                                                                      int sc=live*80+real*30+pawns*10+ok;
-                                                                      if(pawns>=1||ok>=24){
-                                                                                            if(sc>scA){scA=sc;sA=d;nA=num;rA=real;lA=live;}
-                                                                      } else if(sc>scB){scB=sc;sB=d;nB=num;rB=real;lB=live;}
-                                                }
+                                                          if(time(NULL)>dl) goto hdone;
+                                                          size_t l=(size_t)((g_HE[s]-a)<(1<<20)?(g_HE[s]-a):(1<<20));
+                                                          if(!mem_read(a,buf,l)) continue;
+                                                          size_t lm=l&~(size_t)7;
+                                                          for(size_t o=0;o+0x10<=lm;o+=8){
+                                                                                  uint64_t d=*(uint64_t*)(buf+o);
+                                                                                  if(d<0x10000||(d&7)||!HeapHas(d)) continue;
+                                                                                  int32_t num=*(int32_t*)(buf+o+8),mx=*(int32_t*)(buf+o+12);
+                                                                                  if(num<8||num>mx||mx>0x20000) continue;
+                                                                                  int ok=0,pawns=0,real=0,live=0;
+                                                                                  int lim=num<48?num:48;
+                                                                                  for(int i=0;i<lim;i++){
+                                                                                                          uint64_t e=r<uint64_t>(d+(uint64_t)i*8);
+                                                                                                          if(e<0x10000||(e&7)||!HeapHas(e)||!ObjShape(e)) continue;
+                                                                                                          if(!cls_name(e)) continue;
+                                                                                                          ok++;
+                                                                                                          if(pawns<4&&isPawnObj(e)) pawns++;
+                                                                                                          if(i<8&&!is_cdo(e)) real++;
+                                                                                                          if(i<2&&live<2&&outerWorldish(e)) live++;
+                                                                                  }
+                                                                                  if(ok<8) continue;
+                                                                                  int sc=live*80+real*30+pawns*10+ok;
+                                                                                  if(pawns>=1||ok>=24){
+                                                                                                          if(sc>scA){scA=sc;sA=d;nA=num;rA=real;lA=live;}
+                                                                                  } else if(sc>scB){scB=sc;sB=d;nB=num;rB=real;lB=live;}
+                                                          }
                                   }
                       }
           hdone:
@@ -1621,9 +1640,9 @@ jobs:
                       if(g_ActSrcN>0){
                                   int hp=0;
                                   for(int i=0;i<g_ActSrcN;i++){
-                                                uint64_t o=g_ActSrc[i];
-                                                if(isPawnObj(o)){if(addPawn(o)) hp++;continue;}
-                                                if(!is_cdo(o)&&g_LocActorN<24&&outerWorldish(o)) g_LocActors[g_LocActorN++]=o;
+                                                          uint64_t o=g_ActSrc[i];
+                                                          if(isPawnObj(o)){if(addPawn(o)) hp++;continue;}
+                                                          if(!is_cdo(o)&&g_LocActorN<24&&outerWorldish(o)) g_LocActors[g_LocActorN++]=o;
                                   }
                                   ezlog("heap:%d/%d pawnow, %d carrierow (live=%d)",hp,g_ActSrcN,g_LocActorN,g_ActLive);
                       }
@@ -1655,10 +1674,10 @@ jobs:
                       ezlog("skan pawnow n=%d obj=%d",g_ActorN,gNum);
                       if(g_ActorN==0){
                                   for(int i=0;i<obj_limit()&&g_ActorN<256;i++){
-                                                uint64_t o=obj_at(i);
-                                                if(o<0x10000||(o&7)) continue;
-                                                if(!isPawnObj(o)) continue;
-                                                addPawn(o);
+                                                          uint64_t o=obj_at(i);
+                                                          if(o<0x10000||(o&7)) continue;
+                                                          if(!isPawnObj(o)) continue;
+                                                          addPawn(o);
                                   }
                                   ezlog("skan direct n=%d",g_ActorN);
                       }
@@ -1724,13 +1743,19 @@ jobs:
                                   FVector sv=rtp?r<FVector>(rtp+l):r<FVector>(g_Pawn+l);
                                   if(locSane(sv)){float dd,dz;if(selfWin(sv,cam,&dd,&dz)) okSelf=true;}
                       }
+                      int fr=locFront(l);
+                      int rc=realCarrierN();
                       if(nz<1||mg<1000.f||(!okSelf&&dc<2&&nz>=4)){
                                   ezlog("cache loc zly nz=%d mg=%.0f dc=%d sn=%d sp=%.0f",nz,mg,dc,sn,sp);
                                   off_LOC=po;off_ROOT=pr;return false;
                       }
+                      if(!okSelf&&rc>=3&&fr<1){
+                                  ezlog("cache loc bez kierunku fr=%d real=%d",fr,rc);
+                                  off_LOC=po;off_ROOT=pr;return false;
+                      }
                       if(off_ROOT>0) recomputeRoots();
                       if(!g_Pawn){uint64_t a=pickAnchor2();if(a&&locSane(PLocP(a))) g_Pawn=a;}
-                      ezlog("cache loc dobry %d nz=%d mg=%.0f dc=%d sp=%.0f self=%d",l,nz,mg,dc,sp,okSelf?1:0);
+                      ezlog("cache loc dobry %d nz=%d mg=%.0f dc=%d sp=%.0f self=%d fr=%d",l,nz,mg,dc,sp,okSelf?1:0,fr);
                       return true;
           }
           static const int32_t LOC_SEEDS[]={0x620,0x610,0x630,0x600,0x5F0,0x640,0x5E0,0x650,0x548,0x550,0x4FC,0x500,0x508,0x520,0x530,0x540,0x4E0,0x4D0,0x4C0,0x280,0x260,0x240,0x220,0x210,0x208,0x200,0x1F8,0x1F0,0x1E8,0x1E0,0x1D8,0x1D0,0x1C8,0x1C0,0x1B8,0x1B0,0x1A8,0x1A0,0x198,0x190,0x188,0x180,0x178,0x170,0x168,0x160,0x158,0x150};
@@ -1772,18 +1797,21 @@ jobs:
                       int real=realCarrierN();
                       float sc=sp*0.6f+dc*200.f+nz*4.f+mg*0.02f;
                       if(real>=3&&sp<150.f) sc-=120.f;
+                      int fr=locFront(o);
+                      if(fr>0) sc+=fr*140.f;
+                      if(real>=3&&fr<1) sc-=300.f;
                       bool selfOk=false;
                       FVector cam;
                       if(camLocFresh(&cam,nullptr)){
                                   if(g_Pawn){
-                                                int32_t rr=rootOf(g_Pawn);uint64_t rtp=rr>=0?r<uint64_t>(g_Pawn+rr):0;
-                                                FVector sv=rtp?r<FVector>(rtp+o):r<FVector>(g_Pawn+o);
-                                                if(locSane(sv)){
-                                                              float dd,dz;
-                                                              if(selfWin(sv,cam,&dd,&dz)){selfOk=true;sc+=900.f;}
-                                                              else if(dd>1800.f) sc-=250.f;
-                                                              else sc+=40.f;
-                                                }
+                                                          int32_t rr=rootOf(g_Pawn);uint64_t rtp=rr>=0?r<uint64_t>(g_Pawn+rr):0;
+                                                          FVector sv=rtp?r<FVector>(rtp+o):r<FVector>(g_Pawn+o);
+                                                          if(locSane(sv)){
+                                                                                  float dd,dz;
+                                                                                  if(selfWin(sv,cam,&dd,&dz)){selfOk=true;sc+=900.f;}
+                                                                                  else if(dd>1800.f) sc-=250.f;
+                                                                                  else sc+=40.f;
+                                                          }
                                   }
                                   int near=locNearCam(o);
                                   if(near<1&&!selfOk) return -1e9f;
@@ -1812,11 +1840,14 @@ jobs:
                                   int32_t rr=rootOf(g_Pawn);uint64_t rtp=rr>=0?r<uint64_t>(g_Pawn+rr):0;
                                   FVector sv=rtp?r<FVector>(rtp+o):r<FVector>(g_Pawn+o);
                                   if(locSane(sv)){
-                                                float dd,dz;
-                                                selfOk=selfWin(sv,cam,&dd,&dz);
-                                                if(!selfOk&&dd>1800.f){off_LOC=prevOff;return false;}
+                                                          float dd,dz;
+                                                          selfOk=selfWin(sv,cam,&dd,&dz);
+                                                          if(!selfOk&&dd>1800.f){off_LOC=prevOff;return false;}
                                   }
                       }
+                      int fr=locFront(o);
+                      if(!selfOk&&real>=3&&fr<1){off_LOC=prevOff;return false;}
+                      if(!selfOk&&real>=3&&fr<2&&sp<250.f){off_LOC=prevOff;return false;}
                       if(!selfOk){
                                   if(hc&&near<1&&nz<3){off_LOC=prevOff;return false;}
                                   if(nz>=4&&dc<2&&!stable){off_LOC=prevOff;return false;}
@@ -1828,7 +1859,7 @@ jobs:
                       if(!g_Pawn){uint64_t a=pickAnchor2();if(a&&locSane(PLocP(a))) g_Pawn=a;}
                       saveLoc(off_LOC,off_ROOT);
                       saveProg();
-                      ezlog("loc OK 0x%X nz=%d dc=%d sn=%d sp=%.0f mg=%.0f near=%d stable=%d self=%d real=%d car=%d",o,nz,dc,sn,sp,mg,near,stable?1:0,selfOk?1:0,real,g_CarrierN);
+                      ezlog("loc OK 0x%X nz=%d dc=%d sn=%d sp=%.0f mg=%.0f near=%d stable=%d self=%d fr=%d real=%d car=%d",o,nz,dc,sn,sp,mg,near,stable?1:0,selfOk?1:0,fr,real,g_CarrierN);
                       return true;
           }
           static bool discoverLoc(void){
@@ -1843,7 +1874,7 @@ jobs:
                                   for(int i=0;i<scn;i++) if(locAccept(sc[i])) return true;
                                   int32_t lc=locFromCamOn(selfA,ro);
                                   if(lc>0){bool dup=false;for(int i=0;i<scn;i++) if(sc[i]==lc) dup=true;
-                                                if(!dup&&locAccept(lc)) return true;}
+                                                          if(!dup&&locAccept(lc)) return true;}
                       }
                       if(resolveRootLoc()) return true;
                       if(locDirect()){if(off_ROOT>0) recomputeRoots();return true;}
@@ -1898,9 +1929,9 @@ jobs:
                       }
                       if(gChunks){
                                   scanObjs([](uint64_t o){
-                                                if(g_GS) return;
-                                                if(o<0x10000||!cls_has(o,"GameState")||is_cdo(o)) return;
-                                                g_GS=o;
+                                                          if(g_GS) return;
+                                                          if(o<0x10000||!cls_has(o,"GameState")||is_cdo(o)) return;
+                                                          g_GS=o;
                                   },1200000,time(NULL)+5);
                       }
           }
@@ -1945,10 +1976,10 @@ jobs:
                                   if(fabsf(ro)<0.5f) s+=2;
                                   if(p>-80&&p<80) s+=1;
                                   if(hp){
-                                                float d=(l-pl).len();
-                                                if(d>4000.f) continue;
-                                                if(d<400.f) s+=4;
-                                                else if(d<1200.f) s+=2;
+                                                          float d=(l-pl).len();
+                                                          if(d>4000.f) continue;
+                                                          if(d<400.f) s+=4;
+                                                          else if(d<1200.f) s+=2;
                                   }
                                   cand[cn]=(int32_t)o;sc[cn]=s;cn++;
                       }
@@ -2111,13 +2142,14 @@ jobs:
                                   int sn=0;float sp=locSpreadOf(off_LOC,&sn);
                                   int dsn=0;int dc=locDistinct(off_LOC,&dsn);
                                   int rc=realCarrierN();
+                                  int fr=locFront(off_LOC);
                                   g_DC=dc;
-                                  bool bad=(nz<1)||(mg<1000.f)||(nz>=4&&dc<2&&!lobbyish())||(!lobbyish()&&rc>=3&&sp<150.f&&nz<6);
-                                  if(g_EntN>0&&nz>0&&mg>=1000.f) bad=false;
+                                  bool bad=(nz<1)||(mg<1000.f)||(nz>=4&&dc<2&&!lobbyish())||(!lobbyish()&&rc>=3&&sp<150.f&&nz<6)||(!lobbyish()&&rc>=3&&fr<1);
+                                  if(g_EntN>0&&nz>0&&mg>=1000.f&&fr>0) bad=false;
                                   if(bad){
-                                                ezlog("loc %d zly nz=%d mg=%.0f dc=%d sn=%d sp=%.0f real=%d lobby=%d - szukam dalej",off_LOC,nz,mg,dc,sn,sp,rc,lobbyish()?1:0);
-                                                off_LOC=-1;
-                                                if(!discoverLoc()) ezlog("loc FAIL po slabym");
+                                                          ezlog("loc %d zly nz=%d mg=%.0f dc=%d sn=%d sp=%.0f fr=%d real=%d lobby=%d - szukam dalej",off_LOC,nz,mg,dc,sn,sp,fr,rc,lobbyish()?1:0);
+                                                          off_LOC=-1;
+                                                          if(!discoverLoc()) ezlog("loc FAIL po slabym");
                                   }
                       }
                       if(g_World&&off_WGS<0) off_WGS=find_ptr(g_World,0x1000,"GameState");
@@ -2187,9 +2219,9 @@ jobs:
                                   float camf=g_FOV>20?g_FOV:80;
                                   float px=(b.size.height*0.5f)*(tanf(g_Cfg.fov*(float)M_PI/360.f)/tanf(camf*(float)M_PI/360.f));
                                   if(px>4&&px<b.size.height*1.5f){
-                                                CGContextSetStrokeColorWithColor(c,[UIColor colorWithWhite:1 alpha:0.22f].CGColor);
-                                                CGContextSetLineWidth(c,1.0f);
-                                                CGContextStrokeEllipseInRect(c,CGRectMake(cx-px,cy-px,px*2,px*2));
+                                                          CGContextSetStrokeColorWithColor(c,[UIColor colorWithWhite:1 alpha:0.22f].CGColor);
+                                                          CGContextSetLineWidth(c,1.0f);
+                                                          CGContextStrokeEllipseInRect(c,CGRectMake(cx-px,cy-px,px*2,px*2));
                                   }
                       }
                       CGContextSetStrokeColorWithColor(c,[UIColor colorWithWhite:1 alpha:0.8f].CGColor);
@@ -2208,20 +2240,20 @@ jobs:
                                   UIColor *co=e->d<150?UIColor.greenColor:(e->d<300?UIColor.yellowColor:UIColor.redColor);
                                   BOOL tgt=(e->p&&e->p==g_Target);
                                   if(g_Cfg.line){
-                                                CGContextSetStrokeColorWithColor(c,[co colorWithAlphaComponent:0.45f].CGColor);
-                                                CGContextSetLineWidth(c,1.0f);
-                                                CGContextMoveToPoint(c,cx,b.size.height);
-                                                CGContextAddLineToPoint(c,(e->x1+e->x2)*0.5f,e->y2);
-                                                CGContextStrokePath(c);
+                                                          CGContextSetStrokeColorWithColor(c,[co colorWithAlphaComponent:0.45f].CGColor);
+                                                          CGContextSetLineWidth(c,1.0f);
+                                                          CGContextMoveToPoint(c,cx,b.size.height);
+                                                          CGContextAddLineToPoint(c,(e->x1+e->x2)*0.5f,e->y2);
+                                                          CGContextStrokePath(c);
                                   }
                                   if(g_Cfg.box){
-                                                CGContextSetStrokeColorWithColor(c,co.CGColor);
-                                                CGContextSetLineWidth(c,tgt?2.6f:1.4f);
-                                                CGContextStrokeRect(c,CGRectMake(e->x1,e->y1,e->x2-e->x1,e->y2-e->y1));
+                                                          CGContextSetStrokeColorWithColor(c,co.CGColor);
+                                                          CGContextSetLineWidth(c,tgt?2.6f:1.4f);
+                                                          CGContextStrokeRect(c,CGRectMake(e->x1,e->y1,e->x2-e->x1,e->y2-e->y1));
                                   }
                                   if(g_Cfg.name&&e->lb[0]){
-                                                [[NSString stringWithUTF8String:e->lb] drawAtPoint:CGPointMake(e->x1,e->y1-14)
-                                                                                                withAttributes:@{NSFontAttributeName:[UIFont boldSystemFontOfSize:10],NSForegroundColorAttributeName:co}];
+                                                          [[NSString stringWithUTF8String:e->lb] drawAtPoint:CGPointMake(e->x1,e->y1-14)
+                                                                                                      withAttributes:@{NSFontAttributeName:[UIFont boldSystemFontOfSize:10],NSForegroundColorAttributeName:co}];
                                   }
                       }
                       if(g_Cfg.hud){
@@ -2250,24 +2282,24 @@ jobs:
                                   if(!ValidPawn(pw,g_Pawn)) continue;
                                   if(anyReal&&g_ActorCDO[i]) continue;
                                   if(!loose&&!ultra){
-                                                if(anyReal&&cls_has(pw,"Spectator")) continue;
-                                                bool dup=false;
-                                                for(int k=0;k<*n;k++) if(out[k]==pw){dup=true;break;}
-                                                if(dup) continue;
-                                                int32_t ro=g_ActorRoot[i];
-                                                if(lrc&&ro>0&&r<uint64_t>(pw+ro)==lrc) continue;
+                                                          if(anyReal&&cls_has(pw,"Spectator")) continue;
+                                                          bool dup=false;
+                                                          for(int k=0;k<*n;k++) if(out[k]==pw){dup=true;break;}
+                                                          if(dup) continue;
+                                                          int32_t ro=g_ActorRoot[i];
+                                                          if(lrc&&ro>0&&r<uint64_t>(pw+ro)==lrc) continue;
                                   }
                                   FVector bs=PLocP(pw);
                                   bool sane=locSane(bs);
                                   if(!sane){if(!prev) continue;bs=FVector(0,0,0);}
                                   if(sane&&!ultra){
-                                                if(hl&&(bs-lp).len()<20.f) continue;
-                                                if(!loose&&hc&&(bs-cam).len()<25.f) continue;
+                                                          if(hl&&(bs-lp).len()<20.f) continue;
+                                                          if(!loose&&hc&&(bs-cam).len()<25.f) continue;
                                   }
                                   if(!anyReal&&!ultra&&!prev){
-                                                bool same=false;
-                                                for(int k=0;k<*n;k++) if((bs-got[k]).len()<80.f){same=true;break;}
-                                                if(same) continue;
+                                                          bool same=false;
+                                                          for(int k=0;k<*n;k++) if((bs-got[k]).len()<80.f){same=true;break;}
+                                                          if(same) continue;
                                   }
                                   uint64_t ps=0;
                                   if(off_PSPAWN>=0){ps=r<uint64_t>(pw+off_PSPAWN);if(ps<0x10000||!cls_has(ps,"PlayerState")) ps=0;}
@@ -2291,8 +2323,8 @@ jobs:
                                   if(!far){l=cl;rot=cr;f=cf;g_CamSrc=CAM_CACHE;ok=true;}
                                   else {wl=cl;wr=cr;wf=cf;haveWeak=true;if(++g_FarN%30==1) ezlog("kamera odrzucona chk=%d",g_LastSelfChk);}
                       }
-                      if(!ok&&camActor(&l,&rot,&f)){g_CamSrc=CAM_ACTOR;ok=true;}
                       if(!ok&&camSynthetic(&l,&rot,&f)){g_CamSrc=CAM_SYNTH;ok=true;}
+                      if(!ok&&camActor(&l,&rot,&f)){g_CamSrc=CAM_ACTOR;ok=true;}
                       if(!ok&&haveWeak){l=wl;rot=wr;f=wf;g_CamSrc=CAM_WEAK;ok=true;}
                       if(!ok&&g_Cfg.preview){l=FVector(-520,0,170);rot.pitch=-12;rot.yaw=0;rot.roll=0;f=80;g_CamSrc=CAM_SYNTH;ok=true;}
                       if(!ok){g_CamSrc=CAM_NONE;if(++g_CamBad>=20){g_CamBad=0;resolveCam();}return false;}
@@ -2305,6 +2337,7 @@ jobs:
                       FVector fw(cosf(pr)*cosf(yr),cosf(pr)*sinf(yr),sinf(pr));
                       int c=0,sane=0;
                       for(int i=0;i<g_ActorN;i++){
+                                  if(g_ActorCDO[i]) continue;
                                   FVector l=PLocP(g_ActorPawns[i]);
                                   if(!locSane(l)) continue;
                                   sane++;
@@ -2397,33 +2430,40 @@ jobs:
                       if(!Cam()){snprintf(g_Info,sizeof(g_Info),"brak kamery p=%d",g_ActorN);return;}
                       if(!g_CL.ok()) return;
                       if(off_ROT>=0&&g_CamSrc==CAM_CACHE&&!rotOk()){ezlog("rot zly - reset");off_ROT=-1;}
-                      if(g_CamSrc!=CAM_CACHE) fixRotation();
+                      if(frontCount()==0) fixRotation();
                       buildCarriers();
                       uint64_t ls[256],st[256];
                       int n=0;
                       Collect(ls,st,&n,false,false,false);
                       if(n==0&&g_ActorN>0) Collect(ls,st,&n,true,false,false);
                       if(n==0&&g_ActorN>0) Collect(ls,st,&n,true,true,false);
+                      if(n==0&&realPawnN()>0){
+                                  fixRotation();
+                                  Collect(ls,st,&n,false,false,false);
+                                  if(n==0) Collect(ls,st,&n,true,false,false);
+                                  if(n==0) Collect(ls,st,&n,true,true,false);
+                      }
                       if(n==0&&g_ActorN>0&&g_Cfg.preview&&!realPawnExists()){Collect(ls,st,&n,true,true,true);g_PrevN=n;} else g_PrevN=0;
                       int sn=0;float sp=locSpreadOf(off_LOC,&sn);
                       int dsn=0;int dc=locDistinct(off_LOC,&dsn);
                       int nz=offNonZero(off_LOC);
                       float mg=locMag(off_LOC);
                       int rc=realCarrierN();
+                      int fr=locFront(off_LOC);
                       g_NZ=nz;g_DC=dc;
                       bool lb=lobbyish();
-                      bool hardBad=(nz<1)||(mg<1000.f)||(nz>=4&&dc<2)||(!lb&&rc>=3&&sp<150.f);
+                      bool hardBad=(nz<1)||(mg<1000.f)||(nz>=4&&dc<2)||(!lb&&rc>=3&&sp<150.f)||(!lb&&rc>=3&&fr<1);
                       bool badLoc=hardBad;
-                      if(g_EntN>0&&nz>0&&mg>=1000.f) badLoc=false;
+                      if(g_EntN>0&&nz>0&&mg>=1000.f&&fr>0) badLoc=false;
                       if(realPawnN()>0&&n==0&&hardBad) badLoc=true;
                       if(g_ActorN>0&&badLoc){
                                   if(++g_BadT>=4){
-                                                g_BadT=0;
-                                                if(!g_Resolving&&time(NULL)-g_LastTry>4){
-                                                            off_LOC=-1;off_ROOT=-1;dropLoc();
-                                                            ezlog("loc zly n=%d nz=%d mg=%.0f dc=%d sn=%d sp=%.0f real=%d lobby=%d - reset",n,nz,mg,dc,sn,sp,rc,lb?1:0);
-                                                            dispatch_async(dispatch_get_global_queue(0,0),^{resolve();});
-                                                }
+                                                          g_BadT=0;
+                                                          if(!g_Resolving&&time(NULL)-g_LastTry>4){
+                                                                                  off_LOC=-1;off_ROOT=-1;dropLoc();
+                                                                                  ezlog("loc zly n=%d nz=%d mg=%.0f dc=%d sn=%d sp=%.0f fr=%d real=%d lobby=%d - reset",n,nz,mg,dc,sn,sp,fr,rc,lb?1:0);
+                                                                                  dispatch_async(dispatch_get_global_queue(0,0),^{resolve();});
+                                                          }
                                   }
                       } else g_BadT=0;
                       uint64_t best=0;
@@ -2460,8 +2500,8 @@ jobs:
                                   e->p=pw;
                                   e->x1=sx-wd*0.5f;e->y1=y1;e->x2=sx+wd*0.5f;e->y2=y2;e->d=di;e->lb[0]=0;
                                   if(g_Cfg.name){
-                                                PName(st[i],e->lb,sizeof(e->lb));
-                                                if(!e->lb[0]){const char *pn=NameEntry(r<int32_t>(pw+0x18));snprintf(e->lb,sizeof(e->lb),"%s",pn?pn:"player");}
+                                                          PName(st[i],e->lb,sizeof(e->lb));
+                                                          if(!e->lb[0]){const char *pn=NameEntry(r<int32_t>(pw+0x18));snprintf(e->lb,sizeof(e->lb),"%s",pn?pn:"player");}
                                   }
                                   if(g_Cfg.dist){char dd[16];snprintf(dd,sizeof(dd),"[%dm]",(int)di);strncat(e->lb,dd,sizeof(e->lb)-strlen(e->lb)-1);}
                       }
@@ -2471,25 +2511,25 @@ jobs:
                                   g_Dry=0;
                                   g_CamMgr=0;off_CAM=-1;off_CAMM=-1;
                                   if(nz<1||mg<1000.f){off_LOC=-1;off_ROOT=-1;dropLoc();}
-                                  ezlog("ESP puste - heal n=%d nz=%d mg=%.0f dc=%d sn=%d sp=%.0f real=%d",n,nz,mg,dc,sn,sp,rc);
+                                  ezlog("ESP puste - heal n=%d nz=%d mg=%.0f dc=%d sn=%d sp=%.0f fr=%d real=%d",n,nz,mg,dc,sn,sp,fr,rc);
                                   dispatch_async(dispatch_get_global_queue(0,0),^{resolve();});
                       } else if(g_EntN>0) g_Dry=0;
                       float cd=-1;
                       if(g_Pawn){FVector pl=PLocP(g_Pawn);if(locSane(pl)) cd=(pl-g_CL).len();}
-                      snprintf(g_Info,sizeof(g_Info),"p=%d r=%d n=%d ent=%d nz=%d dc=%d sn=%d sp=%.0f cam=%.0f",g_ActorN,realPawnN(),n,g_EntN,nz,dc,sn,sp,cd);
+                      snprintf(g_Info,sizeof(g_Info),"p=%d r=%d n=%d ent=%d nz=%d dc=%d sn=%d sp=%.0f fr=%d cam=%.0f",g_ActorN,realPawnN(),n,g_EntN,nz,dc,sn,sp,fr,cd);
                       if(g_Cfg.aim&&best&&(!g_Panel||g_Panel.hidden)){
                                   FVector ap=AimPt(best);
                                   if(locSane(ap)){
-                                                FVector d=ap-g_CL;
-                                                float hyp=sqrtf(d.x*d.x+d.y*d.y);
-                                                if(hyp>1){
-                                                                      float tp=atan2f(d.z,hyp)*180/(float)M_PI,
-                                                                                          ty=atan2f(d.y,d.x)*180/(float)M_PI;
-                                                                      if(ty<0) ty+=360;
-                                                                      if(off_ROT>=0&&g_PC) aimWrite(g_PC+off_ROT,tp,ty,g_Cfg.smooth,g_Cfg.deadzone);
-                                                                      uint64_t m=camLoc();
-                                                                      if(m&&off_CAM>=0) aimWrite(m+off_CAM+0x1C,tp,ty,g_Cfg.smooth,g_Cfg.deadzone);
-                                                }
+                                                          FVector d=ap-g_CL;
+                                                          float hyp=sqrtf(d.x*d.x+d.y*d.y);
+                                                          if(hyp>1){
+                                                                                  float tp=atan2f(d.z,hyp)*180/(float)M_PI,
+                                                                                      ty=atan2f(d.y,d.x)*180/(float)M_PI;
+                                                                                  if(ty<0) ty+=360;
+                                                                                  if(off_ROT>=0&&g_PC) aimWrite(g_PC+off_ROT,tp,ty,g_Cfg.smooth,g_Cfg.deadzone);
+                                                                                  uint64_t m=camLoc();
+                                                                                  if(m&&off_CAM>=0) aimWrite(m+off_CAM+0x1C,tp,ty,g_Cfg.smooth,g_Cfg.deadzone);
+                                                          }
                                   }
                       }
           }
@@ -2497,7 +2537,7 @@ jobs:
           static void selfTest(void){
                       g_STRun++;
                       ezlog("======== SELF TEST #%d ========",g_STRun);
-                      ezlog("build fix88-selfloc prog=%d",g_ProgStage);
+                      ezlog("build fix89-selfloc prog=%d",g_ProgStage);
                       ezlog("1 MEM init=%d segs=%d heap=%d",g_MemInit,gSegCount,g_HN);
                       ezlog("2 OBJ chunks=%p num=%d stride=0x%X ver=%d/%d lay=%d",gChunks,gNum,gStride,g_VerOK,g_VerTot,g_ObjLayout);
                       ezlog("3 NAME ptr=%p sane=%d",gNames,gNames?NamesSane():0);
@@ -2512,11 +2552,12 @@ jobs:
                       float mgA=locMag(off_LOC);
                       int snA=0;float spA=locSpreadOf(off_LOC,&snA);
                       int dsnA=0;int dcA=locDistinct(off_LOC,&dsnA);
-                      ezlog("5 SELF pawn=%p pc=%p car=%d realCar=%d NZ=%d DC=%d MG=%.0f SP=%.0f locScore=%.0f",(void*)g_Pawn,(void*)g_PC,g_CarrierN,realCarrierN(),nzA,dcA,mgA,spA,locScore(off_LOC));
+                      int frA=locFront(off_LOC);
+                      ezlog("5 SELF pawn=%p pc=%p car=%d realCar=%d NZ=%d DC=%d MG=%.0f SP=%.0f FR=%d locScore=%.0f",(void*)g_Pawn,(void*)g_PC,g_CarrierN,realCarrierN(),nzA,dcA,mgA,spA,frA,locScore(off_LOC));
                       ezlog("6 OFFS cam=%d camm=%d rot=%d psp=%d psn=%d root=%d loc=0x%X",off_CAM,off_CAMM,off_ROT,off_PSP,off_PSN,off_ROOT,off_LOC);
                       FVector cl;FRotator cr;float cf;
                       bool cv=camVec(&cl,&cr,&cf);
-                      ezlog("7 CAM mgr=%p cache=%d chk=%d",(void*)g_CamMgr,cv,cv?camSelfCheck(cl,cr,cf):0);
+                      ezlog("7 CAM mgr=%p cache=%d chk=%d src=%d",(void*)g_CamMgr,cv,cv?camSelfCheck(cl,cr,cf):0,g_CamSrc);
                       int n=0;uint64_t ls[256],st[256];
                       if(off_LOC>0) Collect(ls,st,&n,false,false,false);
                       int n2=0;uint64_t ls2[256],st2[256];
@@ -2680,7 +2721,7 @@ jobs:
                       [g_Panel addSubview:hd];
                       [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
                       UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                      t.text=@"EZFN 12.61.0 fix88-selfloc";
+                      t.text=@"EZFN 12.61.0 fix89-selfloc";
                       t.textColor=UIColor.whiteColor;
                       t.font=[UIFont boldSystemFontOfSize:15];
                       t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
@@ -2771,19 +2812,19 @@ jobs:
                                   time_t now=time(NULL);
                                   if(g_Resolving) return;
                                   if(g_Force||!g_Ready||!g_Pawn||off_LOC<0||off_CAM<0||g_ActorN<3||!listHasReal()){
-                                                time_t wait=g_Fails>12?8:(g_Ready?6:3);
-                                                if(now-g_LastTry>=wait) dispatch_async(dispatch_get_global_queue(0,0),^{resolve();});
+                                                          time_t wait=g_Fails>12?8:(g_Ready?6:3);
+                                                          if(now-g_LastTry>=wait) dispatch_async(dispatch_get_global_queue(0,0),^{resolve();});
                                   } else {
-                                                if(now-g_ListTime>2&&!g_Refreshing){
-                                                      g_Refreshing=true;
-                                                      dispatch_async(dispatch_get_global_queue(0,0),^{refreshActorsFast();g_Refreshing=false;});
-                                                }
-                                                if(now-g_IdxTime>60){
-                                                      dispatch_async(dispatch_get_global_queue(0,0),^{
-                                                                  if(g_Resolving) return;
-                                                                  g_Resolving=true;buildIndex();g_Resolving=false;
-                                                      });
-                                                }
+                                                          if(now-g_ListTime>2&&!g_Refreshing){
+                                                                                  g_Refreshing=true;
+                                                                                  dispatch_async(dispatch_get_global_queue(0,0),^{refreshActorsFast();g_Refreshing=false;});
+                                                          }
+                                                          if(now-g_IdxTime>60){
+                                                                                  dispatch_async(dispatch_get_global_queue(0,0),^{
+                                                                                                          if(g_Resolving) return;
+                                                                                                          g_Resolving=true;buildIndex();g_Resolving=false;
+                                                                                  });
+                                                          }
                                   }
                       }];
                       g_Link=[CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
@@ -2940,7 +2981,7 @@ jobs:
           __attribute__((constructor)) static void ez_init(void) {
                       @autoreleasepool {
                                   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(6.0*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-                                                [EzMenu start];
+                                                          [EzMenu start];
                                   });
                       }
           }
@@ -2954,21 +2995,22 @@ jobs:
           grep -q "locMag" EzMenu.mm
           grep -q "locSelfCam" EzMenu.mm
           grep -q "selfWin" EzMenu.mm
+          grep -q "locFront" EzMenu.mm
       - name: build
         run: |
           set -euo pipefail
           SDK="$PWD/sdks/iPhoneOS14.5.sdk"
           clang++ -target arm64-apple-ios14.0 \
-                              -isysroot "$SDK" \
-                              -F"$SDK/System/Library/Frameworks" \
-                              -std=c++17 -fobjc-arc -fblocks -O2 -w -DNDEBUG \
-                              -fno-exceptions -fno-rtti \
-                              -dynamiclib -fuse-ld=lld \
-                              -Wl,-undefined,dynamic_lookup \
-                              -Wl,-install_name,@executable_path/EzMenu.dylib \
-                              -Wl,-platform_version,ios,14.0,14.5 \
-                              -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
-                              -o EzMenu.dylib EzMenu.mm
+                                  -isysroot "$SDK" \
+                                  -F"$SDK/System/Library/Frameworks" \
+                                  -std=c++17 -fobjc-arc -fblocks -O2 -w -DNDEBUG \
+                                  -fno-exceptions -fno-rtti \
+                                  -dynamiclib -fuse-ld=lld \
+                                  -Wl,-undefined,dynamic_lookup \
+                                  -Wl,-install_name,@executable_path/EzMenu.dylib \
+                                  -Wl,-platform_version,ios,14.0,14.5 \
+                                  -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
+                                  -o EzMenu.dylib EzMenu.mm
           file EzMenu.dylib
       - name: verify
         run: |
