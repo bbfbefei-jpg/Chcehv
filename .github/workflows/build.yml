@@ -1,4 +1,4 @@
-name: build fix96-loc-proj
+name: build fix97-obj-weak
 
 on: [push, workflow_dispatch]
 
@@ -636,35 +636,39 @@ jobs:
                       if(o<0x10000||(o&7)||!HeapHas(o)) return false;
                       const char *c=cls_name(o);
                       if(!c) return false;
-                      if(strstr(c,"Item")||strstr(c,"Definition")||strstr(c,"Spawner")||strstr(c,"Part")||strstr(c,"Component")||strstr(c,"Movement")||strstr(c,"Data")) return false;
+                      if(strstr(c,"ItemDefinition")||strstr(c,"Spawner")||strstr(c,"Movement")||strstr(c,"Component")||strstr(c,"DataAsset")||strstr(c,"Class")) return false;
                       if(pawnRank(c)>=0) return true;
-                      return strstr(c,"Athena")&&(strstr(c,"Character")||strstr(c,"Mannequin"));
+                      return strstr(c,"Character")||strstr(c,"Mannequin")||strstr(c,"Pawn");
           }
           static inline int obj_limit(void){int32_t c=gNum;return c>MAX_OBJ?MAX_OBJ:c;}
-          static bool hasPawnsInObjList(int cap){
-                      if(!gChunks||!gNames) return false;
+          static int pawnHintCount(int cap){
+                      if(!gChunks||!gNames) return -1;
                       int lim=obj_limit();
                       if(cap>0&&lim>cap) lim=cap;
                       const int PER=1024;
                       uint8_t *buf=(uint8_t*)malloc((size_t)PER*gStride);
-                      if(!buf) return false;
-                      time_t dl=time(NULL)+8;
-                      bool hit=false,to=false;
-                      for(int i=0;i<lim&&!hit;){
-                                  if(time(NULL)>dl){to=true;break;}
+                      if(!buf) return 0;
+                      int n=0;
+                      for(int i=0;i<lim&&n<3;){
                                   int32_t ci=i>>16,off=i&0xFFFF;
                                   uint64_t chp=r<uint64_t>((uint64_t)gChunks+(uint64_t)ci*8);
                                   if(chp<0x10000){i=(ci+1)<<16;continue;}
                                   int32_t cnt=0x10000-off;if(cnt>PER) cnt=PER;
                                   if(mem_read(chp+(uint64_t)off*gStride,buf,(size_t)cnt*gStride)){
-                                              for(int32_t k=0;k<cnt;k++){uint64_t o=*(uint64_t*)(buf+(size_t)k*gStride);if(o<0x10000||(o&7)) continue;if(isPawnObj(o)){hit=true;break;}}
+                                              for(int32_t k=0;k<cnt&&n<3;k++){
+                                                          uint64_t o=*(uint64_t*)(buf+(size_t)k*gStride);
+                                                          if(o<0x10000||(o&7)) continue;
+                                                          const char *c=cls_name(o);
+                                                          if(!c) continue;
+                                                          if(pawnRank(c)>=0||strstr(c,"Character")||strstr(c,"Mannequin")||strstr(c,"PlayerController")) n++;
+                                              }
                                   }
                                   i+=cnt;
                       }
                       free(buf);
-                      if(!hit&&to) return true;
-                      return hit;
+                      return n;
           }
+          static bool hasPawnsInObjList(int cap){return pawnHintCount(cap)>0;}
           template <typename F>
           static void scanObjs(F fn,int maxObj,time_t dl){
                       if(!gChunks) return;
@@ -806,10 +810,8 @@ jobs:
           static bool sdk_init(void){
                       for(int attempt=0;attempt<2;attempt++){
                                   if(gChunks){
-                                              if(VerifyObjects()&&gNames&&(g_ActorN>0||hasPawnsInObjList(0))) return true;
-                                              ezlog("objects podejrzane n=%d ver=%d/%d - drop",gNum,g_VerOK,g_VerTot);
-                                              g_BadCh=(uint64_t)gChunks;
-                                              gChunks=0;gNum=0;gStride=0x10;dropAnchor();
+                                              if(VerifyObjects()){if(gNames) return true;}
+                                              else {ezlog("objects reval FAIL %d/%d",g_VerOK,g_VerTot);g_BadCh=(uint64_t)gChunks;gChunks=0;gNum=0;gStride=0x10;dropAnchor();}
                                   }
                                   g_ReadFails=0;
                                   if(!gChunks&&!gNames) loadAnchor();
@@ -823,20 +825,33 @@ jobs:
                                               }
                                               if(!gChunks||!VerifyObjects()){if(gChunks) g_BadCh=(uint64_t)gChunks;gChunks=0;gNum=0;gStride=0x10;ezlog("objects FAIL ver");continue;}
                                               ezlog("objects OK n=%d stride=0x%X ver=%d/%d",gNum,gStride,g_VerOK,g_VerTot);
+                                              g_BadCh=0;
                                   }
                                   if(!gNames){
                                               if(!FindNames()){ezlog("names FAIL r=%d",g_ReadFails);return false;}
                                               ezlog("names OK");saveGn();
                                   }
-                                  if(g_ActorN==0&&!hasPawnsInObjList(0)){
-                                              ezlog("brak pawnow w tablicy n=%d - drop obiektow",gNum);
-                                              g_BadCh=(uint64_t)gChunks;
-                                              gChunks=0;gNum=0;gStride=0x10;dropAnchor();
-                                              continue;
+                                  if(g_ActorN==0){
+                                              int pz=pawnHintCount(0);
+                                              if(pz>0) ezlog("pawnow w tablicy=%d",pz);
+                                              else ezlog("brak pawnow n=%d - zostawiam tablice",gNum);
                                   }
                                   saveGo();
                                   return true;
                       }
+                      if(g_BestCh){
+                                  uint64_t bc=(uint64_t)g_BestCh;
+                                  int32_t bn=r<int32_t>(bc+0x0C),bm=r<int32_t>(bc+0x08);
+                                  g_BadCh=0;
+                                  if(bn>0&&bm>0&&TryObjects(bc,bn,bm)&&VerifyObjects()){
+                                              g_BadCh=0;
+                                              ezlog("objects BEST awaryjnie n=%d ver=%d/%d",gNum,g_VerOK,g_VerTot);
+                                              saveGo();
+                                              if(!gNames&&FindNames()) saveGn();
+                                              return true;
+                                  }
+                      }
+                      gChunks=0;gNum=0;gStride=0x10;
                       ezlog("objects FAIL po 2 probach");
                       return false;
           }
@@ -1945,7 +1960,7 @@ jobs:
                       ezlog("loc OK 0x%X nz=%d dc=%d sn=%d sp=%.0f mg=%.0f near=%d stable=%d self=%d fr=%d real=%d car=%d",o,nz,dc,sn,sp,mg,near,stable?1:0,selfOk?1:0,fr,real,g_CarrierN);
                       return true;
           }
-          /* FIX96: score oparty na projekcji wlasnego pawna z prawdziwej kamery */
+          /* FIX97: score oparty na projekcji wlasnego pawna + silna kara za MG */
           static float locStatScore(int32_t off,int mode){
                       if(off<=0) return -1e9f;
                       int sane=0,dc=0;FVector cell[16];float sp=0,mg=0;
@@ -1968,11 +1983,12 @@ jobs:
                       if(sane<2) return -1e9f;
                       for(int a=0;a<dc;a++) for(int b=a+1;b<dc;b++){float d=(cell[a]-cell[b]).len();if(d>sp) sp=d;}
                       float sc=(float)sane*10.f+(float)dc*70.f+sp*0.04f;
-                      if(mg>6000.f) sc-=(mg-6000.f)*0.002f;
+                      if(mg>4000.f) sc-=(mg-4000.f)*0.02f;
+                      if(mg<600.f) sc-=150.f;
                       if(haveSelf&&g_HasCam&&g_HasRot){
                                   if(projOk(g_CamV,g_CamR,g_CamF,selfV)) sc+=400.f;
-                                  else sc-=200.f;
-                      } else if(!haveSelf) sc-=60.f;
+                                  else sc-=250.f;
+                      } else if(!haveSelf) sc-=80.f;
                       return sc;
           }
           static int realLocSane(int32_t off){
@@ -2286,7 +2302,7 @@ jobs:
                       if(g_ActorN<8) scanPawnsGlobal();else refreshActorsFast();
                       if(!listHasReal()) scanPawnsGlobal();
                       if(g_ActorN==0&&gChunks){
-                                              if(++g_ZeroPawn>=2){g_ZeroPawn=0;g_BadCh=(uint64_t)gChunks;gChunks=0;gNum=0;gStride=0x10;dropAnchor();ezlog("0 pawnow 2x - drop tablicy");}
+                                              if(++g_ZeroPawn>=4){g_ZeroPawn=0;g_BadCh=(uint64_t)gChunks;gChunks=0;gNum=0;gStride=0x10;dropAnchor();ezlog("0 pawnow 4x - drop tablicy");}
                       } else g_ZeroPawn=0;
                       if((g_ActSrcN<8||g_ActLive==0||realPawnN()==0)&&time(NULL)-g_HeapLast>10){g_HeapLast=time(NULL);actorsFromHeap(12);}
                       ezlog("pawn=%d real=%d live=%d level=%p act=%d heap=%d lobby=%d st=%d",g_ActorN,realPawnN(),g_ActLive,(void*)g_Level,off_LACT,g_ActSrcN,lobbyish()?1:0,stage());
@@ -2738,7 +2754,7 @@ jobs:
                       if(g_ActorN>0&&badLoc){
                                               if(++g_BadT>=4){
                                                                       g_BadT=0;
-                                                                      if(!g_Resolving&&time(NULL)-g_LastTry>4){
+                                                                      if(!g_Resolving&&time()-g_LastTry>4){
                                                                                                               off_LOC=-1;off_ROOT=-1;dropLoc();
                                                                                                               ezlog("loc zly n=%d nz=%d mg=%.0f dc=%d sn=%d sp=%.0f fr=%d real=%d - reset",n,nz,mg,dc,sn,sp,fr,rc);
                                                                                                               dispatch_async(dispatch_get_global_queue(0,0),^{resolve();});
@@ -2800,9 +2816,9 @@ jobs:
           static void selfTest(void){
                       g_STRun++;
                       ezlog("======== SELF TEST #%d ========",g_STRun);
-                      ezlog("build fix96-loc-proj");
+                      ezlog("build fix97-obj-weak");
                       ezlog("1 MEM init=%d heap=%d",g_MemInit,g_HN);
-                      ezlog("2 OBJ chunks=%p num=%d stride=0x%X ver=%d/%d pawnow=%d",gChunks,gNum,gStride,g_VerOK,g_VerTot,hasPawnsInObjList(0));
+                      ezlog("2 OBJ chunks=%p num=%d stride=0x%X ver=%d/%d pawnow=%d",gChunks,gNum,gStride,g_VerOK,g_VerTot,pawnHintCount(0));
                       ezlog("3 NAME ptr=%p sane=%d",gNames,gNames?NamesSane():0);
                       actorsFromHeap(10);
                       ezlog("4 SCAN actors=%d heap=%d live=%d real=%d st=%d",g_ActorN,g_ActSrcN,g_ActLive,realPawnN(),stage());
@@ -2971,7 +2987,7 @@ jobs:
                       [g_Panel addSubview:hd];
                       [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
                       UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                      t.text=@"EZFN 12.61.0 fix96-loc-proj";
+                      t.text=@"EZFN 12.61.0 fix97-obj-weak";
                       t.textColor=UIColor.whiteColor;
                       t.font=[UIFont boldSystemFontOfSize:15];
                       t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
@@ -3240,7 +3256,7 @@ jobs:
           CPPEOF
           set -euo pipefail
           grep -q "projOk" EzMenu.mm
-          grep -q "FIX96" EzMenu.mm
+          grep -q "pawnHintCount" EzMenu.mm
           grep -q "g_CamR" EzMenu.mm
           grep -q "@\"Linie\"" EzMenu.mm
       - name: build
