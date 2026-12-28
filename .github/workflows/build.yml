@@ -481,6 +481,17 @@ jobs:
                       for(int i=0;i<n;i++) for(int k=i+1;k<n;k++){float d=(v[i]-v[k]).len();if(d>mx) mx=d;}
                       return mx;
           }
+          static float locMag(int32_t off){
+                      if(off<0||!g_CarrierN) return 0.f;
+                      float mx=0;
+                      for(int i=0;i<g_CarrierN&&i<8;i++){
+                                  FVector v;
+                                  if(!actorLocAt(g_Carrier[i],g_CarrierRoot[i],off,&v)) continue;
+                                  float a=fabsf(v.x)>fabsf(v.y)?fabsf(v.x):fabsf(v.y);
+                                  if(a>mx) mx=a;
+                      }
+                      return mx;
+          }
           static int offNonZero(int32_t off){
                       if(off<0||!g_CarrierN) return 0;
                       int nz=0;
@@ -572,7 +583,7 @@ jobs:
           }
           static int pawnRank(const char *c){
                       if(!c) return -1;
-                      if(strstr(c,"Movement")||strstr(c,"Component")||strstr(c,"Controller")||strstr(c,"Settings")||strstr(c,"AnimInstance")||strstr(c,"Subsystem")||strstr(c,"Widget")||strstr(c,"Action")||strstr(c,"Sampler")||strstr(c,"ViewModel")||strstr(c,"Testing")||strstr(c,"AbilitySystem")||strstr(c,"Emitter")||strstr(c,"Projectile")||strstr(c,"Preview")||strstr(c,"Vehicle")||strstr(c,"Trap")||strstr(c,"Building")||strstr(c,"Prop")) return -1;
+                      if(strstr(c,"Movement")||strstr(c,"Component")||strstr(c,"Controller")||strstr(c,"Settings")||strstr(c,"AnimInstance")||strstr(c,"Subsystem")||strstr(c,"Widget")||strstr(c,"Action")||strstr(c,"Sampler")||strstr(c,"ViewModel")||strstr(c,"Testing")||strstr(c,"AbilitySystem")||strstr(c,"Emitter")||strstr(c,"Projectile")||strstr(c,"Preview")||strstr(c,"Vehicle")||strstr(c,"Trap")||strstr(c,"Building")||strstr(c,"Prop")||strstr(c,"Definition")||strstr(c,"Item")) return -1;
                       if(strstr(c,"FortPlayerPawn")) return 0;
                       if(strstr(c,"Athena")&&strstr(c,"Pawn")) return 0;
                       if(strstr(c,"AthenaCharacter")) return 0;
@@ -795,7 +806,7 @@ jobs:
                       FVector l=r<FVector>(m+off_CAM+0x10);
                       float f=r<float>(m+off_CAM+0x28);
                       if(!l.ok()||!locNonZero(l)) return false;
-                      if(!isfinite(f)||f<20||f>170) return false;
+                      if(!isfinite(f)||f<15||f>175) return false;
                       if(out) *out=l;
                       if(fov) *fov=f;
                       return true;
@@ -991,7 +1002,7 @@ jobs:
                                   if(!c||is_cdo(o)) return;
                                   if(g_Idx.gin<6&&(strstr(c,"GameInstance")||(strstr(c,"Instance")&&!strstr(c,"Module")&&!strstr(c,"Subsystem")))){g_Idx.gi[g_Idx.gin++]=o;return;}
                                   if(g_Idx.lpn<24&&strstr(c,"LocalPlayer")){g_Idx.lp[g_Idx.lpn++]=o;return;}
-                                  if(g_Idx.cmn<16&&strstr(c,"CameraManager")){g_Idx.cm[g_Idx.cmn++]=o;return;}
+                                  if(g_Idx.cmn<16&&strstr(c,"Camera")){g_Idx.cm[g_Idx.cmn++]=o;return;}
                                   if(g_Idx.pcn<32&&strstr(c,"PlayerController")){g_Idx.pc[g_Idx.pcn++]=o;return;}
                                   if(g_Idx.gsn<16&&strstr(c,"GameState")){g_Idx.gs[g_Idx.gsn++]=o;return;}
                                   if(g_Idx.psn<64&&strstr(c,"PlayerState")){g_Idx.ps[g_Idx.psn++]=o;return;}
@@ -1016,7 +1027,7 @@ jobs:
                       if(*n>=24) return false;
                       int sc=rk*10+bonus;
                       if(find_ptr(pc,0x2000,"NetConnection")>=0) sc+=15;
-                      int32_t cm=find_ptr(pc,0x3000,"CameraManager");
+                      int32_t cm=find_ptr(pc,0x6000,"CameraManager");
                       if(cm>=0){sc+=10;uint64_t mg=r<uint64_t>(pc+cm);if(mg>0x10000&&povAt(mg,nullptr)) sc+=25;}
                       if(find_ptr(pc,0x2000,"PlayerState")>=0) sc+=15;
                       int32_t pa=find_ptr(pc,0x2000,"Pawn");
@@ -1056,7 +1067,7 @@ jobs:
                       g_PCWeak=(bestSc<40);
                       if(coff[best]>=0&&coff[best]<0x4000){off_LPC=coff[best];g_PClp=true;}
                       if(off_CAMM<0&&g_PC){
-                                  int32_t cm=find_ptr(g_PC,0x3000,"CameraManager");
+                                  int32_t cm=find_ptr(g_PC,0x6000,"CameraManager");
                                   if(cm>=0){off_CAMM=cm;int32_t po=-1;uint64_t mg=r<uint64_t>(g_PC+cm);if(mg>0x10000&&povAt(mg,&po)) off_CAM=po;}
                       }
                       if(off_PCPS<0&&g_PC){int32_t a=find_ptr(g_PC,0x2000,"PlayerState");if(a>=0) off_PCPS=a;}
@@ -1099,7 +1110,7 @@ jobs:
                       }
                       return best;
           }
-          /* FIX85: root+loc z walidacja po unikalnosci pozycji i dystansie do kamery */
+          /* FIX86: skala swiata + wybor najlepszego kandydata */
           static bool compShape(uint64_t c,uint64_t owner){
                       if(c<0x10000||(c&7)||!HeapHas(c)) return false;
                       if(!ObjShape(c)) return false;
@@ -1109,14 +1120,16 @@ jobs:
                       if(r<uint64_t>(c+0x20)!=owner) return false;
                       return true;
           }
-          static int pairEval(uint64_t *c,int n,int32_t ro,int32_t lo,float *sp,int *dc,float *selfD){
-                      int sane=0;*dc=0;*selfD=-1.f;FVector cell[16];
+          static int pairEval(uint64_t *c,int n,int32_t ro,int32_t lo,float *sp,int *dc,float *selfD,float *mag){
+                      int sane=0;*dc=0;*selfD=-1.f;*mag=0.f;FVector cell[16];
                       for(int i=0;i<n;i++){
                                   uint64_t q=ro>=0?r<uint64_t>(c[i]+ro):c[i];
                                   if(ro>=0&&!compShape(q,c[i])) continue;
                                   FVector v=r<FVector>(q+lo);
                                   if(!locSane(v)) continue;
                                   sane++;
+                                  float a=fabsf(v.x)>fabsf(v.y)?fabsf(v.x):fabsf(v.y);
+                                  if(a>*mag) *mag=a;
                                   if(g_HasCam&&c[i]==g_Pawn) *selfD=(v-g_CamV).len();
                                   bool seen=false;
                                   for(int k=0;k<*dc;k++) if((v-cell[k]).len()<100.f){seen=true;break;}
@@ -1150,9 +1163,9 @@ jobs:
                       for(int r=0;r<rn;r++){
                                   for(uint32_t lo=0x40;lo<0x800;lo+=4){
                                               if(time(NULL)>dl&&bLo>0) break;
-                                              int dc=0;float sp=0,selfD=-1;
-                                              int sane=pairEval(c,lim,roots[r],(int32_t)lo,&sp,&dc,&selfD);
-                                              if(sane<3||dc<3||sp<200.f) continue;
+                                              int dc=0;float sp=0,selfD=-1,mag=0;
+                                              int sane=pairEval(c,lim,roots[r],(int32_t)lo,&sp,&dc,&selfD,&mag);
+                                              if(sane<3||dc<3||sp<800.f||mag<1000.f) continue;
                                               if(dc*2<sane) continue;
                                               bool camOk=!g_HasCam||(selfD>=5.f&&selfD<=1500.f);
                                               if(g_HasCam&&!camOk) continue;
@@ -1165,8 +1178,8 @@ jobs:
                       off_LOC=bLo;
                       if(off_ROOT>0) recomputeRoots();
                       ezlog("rootloc ro=%d lo=0x%X sane=%d dc=%d sp=%.0f cam=%d",bRo,bLo,bSane,bDc,bSp,bCam?1:0);
-                  // saveLoc(off_LOC,off_ROOT>0?off_ROOT:-1);
-                  // saveProg();
+                      saveLoc(off_LOC,off_ROOT>0?off_ROOT:-1);
+                      saveProg();
                       return true;
           }
           static int32_t rootProbe(uint64_t p){
@@ -1204,21 +1217,31 @@ jobs:
           }
           static bool locDirect(void){
                       if(!g_Pawn||g_CarrierN<1) return false;
-                      FVector cam;bool hc=camLocFresh(&cam,nullptr);
                       if(off_ROOT<0){int32_t rp=rootProbe(g_Pawn);if(rp>0){off_ROOT=rp;ezlog("root probe=%d",rp);}}
-                      int32_t rt[3]={0,off_ROOT,rootOf(g_Pawn)};
-                      for(int r=0;r<3;r++){
-                                  if(rt[r]<0) continue;
-                                  if(r&&rt[r]==rt[0]) continue;
-                                  for(uint32_t o=0x60;o<0xB00;o+=4){
+                      int32_t rt[2];int rn=0;
+                      if(off_ROOT>0) rt[rn++]=off_ROOT;
+                      rt[rn++]=-1;
+                      int32_t cand[96];int cn=0;
+                      for(int r=0;r<rn&&cn<96;r++){
+                                  int before=cn;
+                                  for(uint32_t o=0x60;o<0xC00&&cn<96;o+=4){
                                               FVector v;
                                               if(!actorLocAt(g_Pawn,rt[r],o,&v)) continue;
-                                              if(hc&&(v-cam).len()>6000.f) continue;
-                                              off_LOC=(int32_t)o;
-                                              ezlog("loc DIRECT 0x%X rt=%d hc=%d",o,rt[r],hc?1:0);
-                                              return true;
+                                              if(fabsf(v.x)<1000.f&&fabsf(v.y)<1000.f) continue;
+                                              cand[cn++]=(int32_t)o;
                                   }
+                                  if(cn>before) break;
                       }
+                      if(!cn) return false;
+                      int lim=cn<40?cn:40;
+                      int best=-1;float bs=-1e9f;
+                      for(int i=0;i<lim;i++){
+                                  float s=locScore(cand[i]);
+                                  if(s>bs){bs=s;best=cand[i];}
+                      }
+                      ezlog("locDirect %d kand best=0x%X sc=%.0f",cn,best,bs);
+                      if(best>0&&bs>-1e8f&&locAccept(best)) return true;
+                      for(int i=0;i<cn;i++) if(locAccept(cand[i])) return true;
                       return false;
           }
           static uint64_t nearestRealToCam(float minD,float maxD,float *outd){
@@ -1661,15 +1684,16 @@ jobs:
                       int32_t po=off_LOC,pr=off_ROOT;
                       off_LOC=l;off_ROOT=rt;
                       int nz=offNonZero(l);
+                      float mg=locMag(l);
                       int sn=0;float sp=locSpreadOf(l,&sn);
                       int dsn=0;int dc=locDistinct(l,&dsn);
-                      if(nz<1||(dc<2&&nz>=4)){
-                                  ezlog("cache loc zly nz=%d dc=%d sn=%d sp=%.0f",nz,dc,sn,sp);
+                      if(nz<1||mg<1000.f||(dc<2&&nz>=4)){
+                                  ezlog("cache loc zly nz=%d mg=%.0f dc=%d sn=%d sp=%.0f",nz,mg,dc,sn,sp);
                                   off_LOC=po;off_ROOT=pr;return false;
                       }
                       if(off_ROOT>0) recomputeRoots();
                       if(!g_Pawn){uint64_t a=pickAnchor2();if(a&&locSane(PLocP(a))) g_Pawn=a;}
-                      ezlog("cache loc dobry %d nz=%d dc=%d sp=%.0f",l,nz,dc,sp);
+                      ezlog("cache loc dobry %d nz=%d mg=%.0f dc=%d sp=%.0f",l,nz,mg,dc,sp);
                       return true;
           }
           static const int32_t LOC_SEEDS[]={0x620,0x610,0x630,0x600,0x5F0,0x640,0x5E0,0x650,0x548,0x550,0x4FC,0x500,0x508,0x520,0x530,0x540,0x4E0,0x4D0,0x4C0,0x280,0x260,0x240,0x220,0x210,0x208,0x200,0x1F8,0x1F0,0x1E8,0x1E0,0x1D8,0x1D0,0x1C8,0x1C0,0x1B8,0x1B0,0x1A8,0x1A0,0x198,0x190,0x188,0x180,0x178,0x170,0x168,0x160,0x158,0x150};
@@ -1704,11 +1728,13 @@ jobs:
                       if(o<=0) return -1e9f;
                       int nz=offNonZero(o);
                       if(nz<3) return -1e9f;
+                      float mg=locMag(o);
+                      if(mg<1000.f) return -1e9f;
                       int sn=0;float sp=locSpreadOf(o,&sn);
                       int dsn=0;int dc=locDistinct(o,&dsn);
                       int real=realCarrierN();
                       if(nz>=4&&dc<3) return -1e9f;
-                      float sc=sp*0.6f+dc*200.f+nz*4.f;
+                      float sc=sp*0.6f+dc*200.f+nz*4.f+mg*0.02f;
                       if(real>=3&&sp<150.f) sc-=120.f;
                       FVector cam;
                       if(camLocFresh(&cam,nullptr)){
@@ -1723,13 +1749,15 @@ jobs:
           static bool locAccept(int32_t o){
                       if(g_CarrierN<1||o<=0) return false;
                       int nz=offNonZero(o);
+                      if(nz<1) return false;
+                      float mg=locMag(o);
+                      if(nz>=3&&mg<1000.f) return false;
                       int sn=0;float sp=locSpreadOf(o,&sn);
                       int dsn=0;int dc=locDistinct(o,&dsn);
                       bool stable=locStableAt(o);
                       FVector cam;bool hc=camLocFresh(&cam,nullptr);
                       int near=hc?locNearCam(o):0;
                       int real=realCarrierN();
-                      if(nz<1) return false;
                       if(hc&&near<1&&nz<3) return false;
                       if(nz>=4&&dc<2&&!stable) return false;
                       if(!lobbyish()&&real>=3&&nz<2&&sp<60.f) return false;
@@ -1742,7 +1770,7 @@ jobs:
                       if(!g_Pawn){uint64_t a=pickAnchor2();if(a&&locSane(PLocP(a))) g_Pawn=a;}
                       saveLoc(off_LOC,off_ROOT);
                       saveProg();
-                      ezlog("loc OK 0x%X nz=%d dc=%d sn=%d sp=%.0f near=%d stable=%d real=%d car=%d",o,nz,dc,sn,sp,near,stable?1:0,real,g_CarrierN);
+                      ezlog("loc OK 0x%X nz=%d dc=%d sn=%d sp=%.0f mg=%.0f near=%d stable=%d real=%d car=%d",o,nz,dc,sn,sp,mg,near,stable?1:0,real,g_CarrierN);
                       return true;
           }
           static bool discoverLoc(void){
@@ -1845,7 +1873,7 @@ jobs:
                       int32_t cand[16];float sc[16];int cn=0;
                       for(uint32_t o=0;o<0x2000&&cn<16;o+=4){
                                   float f=r<float>(mg+o+0x28);
-                                  if(f<20||f>170) continue;
+                                  if(f<15||f>175) continue;
                                   FVector l=r<FVector>(mg+o+0x10);
                                   if(!l.ok()||!locNonZero(l)) continue;
                                   float p=r<float>(mg+o+0x1C),y=r<float>(mg+o+0x20),ro=r<float>(mg+o+0x24);
@@ -1879,7 +1907,7 @@ jobs:
                       uint64_t best=0;int32_t bestPo=-1;float bs=1e9f;
                       for(int i=0;i<g_Idx.cmn;i++){
                                   uint64_t mg=g_Idx.cm[i];
-                                  if(mg<0x10000||(mg&7)||!HeapHas(mg)||!cls_has(mg,"CameraManager")||is_cdo(mg)) continue;
+                                  if(mg<0x10000||(mg&7)||!HeapHas(mg)||!cls_has(mg,"Camera")||is_cdo(mg)) continue;
                                   int32_t po=-1;
                                   if(!povAt(mg,&po)) continue;
                                   FVector l=r<FVector>(mg+po+0x10);
@@ -1902,10 +1930,10 @@ jobs:
                       if(a<0) return false;
                       uint64_t pc=r<uint64_t>(g_LP+a);
                       if(pc<0x10000||(pc&7)||!HeapHas(pc)||!cls_has(pc,"PlayerController")) return false;
-                      int32_t o=find_ptr(pc,0x3000,"CameraManager");
+                      int32_t o=find_ptr(pc,0x6000,"CameraManager");
                       if(o<0) return false;
                       uint64_t m=r<uint64_t>(pc+o);
-                      if(m<0x10000||(m&7)||!cls_has(m,"CameraManager")) return false;
+                      if(m<0x10000||(m&7)||!cls_has(m,"Camera")) return false;
                       int32_t po=-1;
                       if(!povAt(m,&po)) return false;
                       g_PC=pc;g_CamMgr=m;off_CAM=po;off_CAMM=o;
@@ -1920,7 +1948,7 @@ jobs:
                       int tries=0;
                       for(int i=0;i<max&&tries<64;i++){
                                   uint64_t o=obj_at(i);
-                                  if(o<0x10000||(o&7)||!HeapHas(o)||!cls_has(o,"CameraManager")||is_cdo(o)) continue;
+                                  if(o<0x10000||(o&7)||!HeapHas(o)||!cls_has(o,"Camera")||is_cdo(o)) continue;
                                   tries++;
                                   int32_t po=-1;
                                   if(!povAt(o,&po)) continue;
@@ -1934,10 +1962,10 @@ jobs:
           }
           static bool camMgrFromPC(void){
                       if(!g_PC) return false;
-                      int32_t o=find_ptr(g_PC,0x3000,"CameraManager");
+                      int32_t o=find_ptr(g_PC,0x6000,"CameraManager");
                       if(o<0) return false;
                       uint64_t m=r<uint64_t>(g_PC+o);
-                      if(m<0x10000||(m&7)||!cls_has(m,"CameraManager")) return false;
+                      if(m<0x10000||(m&7)||!cls_has(m,"Camera")) return false;
                       int32_t po=-1;
                       if(!povAt(m,&po)) return false;
                       g_CamMgr=m;off_CAM=po;off_CAMM=o;
@@ -2017,14 +2045,15 @@ jobs:
                       if(off_LOC<0){if(!discoverLoc()) ezlog("loc FAIL");}
                       else {
                                   int nz=offNonZero(off_LOC);
+                                  float mg=locMag(off_LOC);
                                   int sn=0;float sp=locSpreadOf(off_LOC,&sn);
                                   int dsn=0;int dc=locDistinct(off_LOC,&dsn);
                                   int rc=realCarrierN();
                                   g_DC=dc;
-                                  bool bad=(nz<1)||(nz>=4&&dc<2&&!lobbyish())||(!lobbyish()&&rc>=3&&sp<150.f&&nz<6);
-                                  if(g_EntN>0&&nz>0) bad=false;
+                                  bool bad=(nz<1)||(mg<1000.f)||(nz>=4&&dc<2&&!lobbyish())||(!lobbyish()&&rc>=3&&sp<150.f&&nz<6);
+                                  if(g_EntN>0&&nz>0&&mg>=1000.f) bad=false;
                                   if(bad){
-                                              ezlog("loc %d zly nz=%d dc=%d sn=%d sp=%.0f real=%d lobby=%d - szukam dalej",off_LOC,nz,dc,sn,sp,rc,lobbyish()?1:0);
+                                              ezlog("loc %d zly nz=%d mg=%.0f dc=%d sn=%d sp=%.0f real=%d lobby=%d - szukam dalej",off_LOC,nz,mg,dc,sn,sp,rc,lobbyish()?1:0);
                                               off_LOC=-1;
                                               if(!discoverLoc()) ezlog("loc FAIL po slabym");
                                   }
@@ -2042,10 +2071,11 @@ jobs:
                       {
                                   int nz=offNonZero(off_LOC);
                                   g_NZ=nz;
+                                  float mg=locMag(off_LOC);
                                   int sn=0;float sp=locSpreadOf(off_LOC,&sn);
                                   int dsn=0;int dc=locDistinct(off_LOC,&dsn);
                                   g_DC=dc;
-                                  ezlog("off LPC=%d cam=%d rot=%d psp=%d psn=%d root=%d loc=0x%X act=%d pawns=%d real=%d live=%d car=%d nz=%d dc=%d sane=%d sp=%.0f",off_LPC,off_CAM,off_ROT,off_PSP,off_PSN,off_ROOT,off_LOC,off_LACT,g_ActorN,realPawnN(),g_ActLive,g_CarrierN,nz,dc,sn,sp);
+                                  ezlog("off LPC=%d cam=%d rot=%d psp=%d psn=%d root=%d loc=0x%X act=%d pawns=%d real=%d live=%d car=%d nz=%d dc=%d mg=%.0f sane=%d sp=%.0f",off_LPC,off_CAM,off_ROT,off_PSP,off_PSN,off_ROOT,off_LOC,off_LACT,g_ActorN,realPawnN(),g_ActLive,g_CarrierN,nz,dc,mg,sn,sp);
                       }
                       g_Ready=(off_LOC>0);
                       g_Fails=g_Ready?0:g_Fails+1;
@@ -2316,19 +2346,20 @@ jobs:
                       int sn=0;float sp=locSpreadOf(off_LOC,&sn);
                       int dsn=0;int dc=locDistinct(off_LOC,&dsn);
                       int nz=offNonZero(off_LOC);
+                      float mg=locMag(off_LOC);
                       int rc=realCarrierN();
                       g_NZ=nz;g_DC=dc;
                       bool lb=lobbyish();
-                      bool hardBad=(nz<1)||(nz>=4&&dc<2)||(!lb&&rc>=3&&sp<150.f);
+                      bool hardBad=(nz<1)||(mg<1000.f)||(nz>=4&&dc<2)||(!lb&&rc>=3&&sp<150.f);
                       bool badLoc=hardBad;
-                      if(g_EntN>0&&nz>0) badLoc=false;
+                      if(g_EntN>0&&nz>0&&mg>=1000.f) badLoc=false;
                       if(realPawnN()>0&&n==0&&hardBad) badLoc=true;
                       if(g_ActorN>0&&badLoc){
                                   if(++g_BadT>=4){
                                               g_BadT=0;
                                               if(!g_Resolving&&time(NULL)-g_LastTry>4){
                                                           off_LOC=-1;off_ROOT=-1;dropLoc();
-                                                          ezlog("loc zly n=%d nz=%d dc=%d sn=%d sp=%.0f real=%d lobby=%d - reset",n,nz,dc,sn,sp,rc,lb?1:0);
+                                                          ezlog("loc zly n=%d nz=%d mg=%.0f dc=%d sn=%d sp=%.0f real=%d lobby=%d - reset",n,nz,mg,dc,sn,sp,rc,lb?1:0);
                                                           dispatch_async(dispatch_get_global_queue(0,0),^{resolve();});
                                               }
                                   }
@@ -2377,8 +2408,8 @@ jobs:
                       if(g_EntN==0&&++g_Dry>60&&!g_Resolving){
                                   g_Dry=0;
                                   g_CamMgr=0;off_CAM=-1;off_CAMM=-1;
-                                  if(nz<1){off_LOC=-1;off_ROOT=-1;dropLoc();}
-                                  ezlog("ESP puste - heal n=%d nz=%d dc=%d sn=%d sp=%.0f real=%d",n,nz,dc,sn,sp,rc);
+                                  if(nz<1||mg<1000.f){off_LOC=-1;off_ROOT=-1;dropLoc();}
+                                  ezlog("ESP puste - heal n=%d nz=%d mg=%.0f dc=%d sn=%d sp=%.0f real=%d",n,nz,mg,dc,sn,sp,rc);
                                   dispatch_async(dispatch_get_global_queue(0,0),^{resolve();});
                       } else if(g_EntN>0) g_Dry=0;
                       float cd=-1;
@@ -2404,7 +2435,7 @@ jobs:
           static void selfTest(void){
                       g_STRun++;
                       ezlog("======== SELF TEST #%d ========",g_STRun);
-                      ezlog("build fix85-locfix prog=%d",g_ProgStage);
+                      ezlog("build fix86-magloc prog=%d",g_ProgStage);
                       ezlog("1 MEM init=%d segs=%d heap=%d",g_MemInit,gSegCount,g_HN);
                       ezlog("2 OBJ chunks=%p num=%d stride=0x%X ver=%d/%d lay=%d",gChunks,gNum,gStride,g_VerOK,g_VerTot,g_ObjLayout);
                       ezlog("3 NAME ptr=%p sane=%d",gNames,gNames?NamesSane():0);
@@ -2416,9 +2447,10 @@ jobs:
                                   ezlog("   pawn[%d] %p cls=%s rk=%d cdo=%d root=%d loc=%.0f/%.0f/%.0f",i,(void*)g_ActorPawns[i],c?c:"?",pawnRank(c),g_ActorCDO[i],g_ActorRoot[i],l.x,l.y,l.z);
                       }
                       int nzA=offNonZero(off_LOC);
+                      float mgA=locMag(off_LOC);
                       int snA=0;float spA=locSpreadOf(off_LOC,&snA);
                       int dsnA=0;int dcA=locDistinct(off_LOC,&dsnA);
-                      ezlog("5 SELF pawn=%p pc=%p car=%d realCar=%d NZ=%d DC=%d SP=%.0f locScore=%.0f",(void*)g_Pawn,(void*)g_PC,g_CarrierN,realCarrierN(),nzA,dcA,spA,locScore(off_LOC));
+                      ezlog("5 SELF pawn=%p pc=%p car=%d realCar=%d NZ=%d DC=%d MG=%.0f SP=%.0f locScore=%.0f",(void*)g_Pawn,(void*)g_PC,g_CarrierN,realCarrierN(),nzA,dcA,mgA,spA,locScore(off_LOC));
                       ezlog("6 OFFS cam=%d camm=%d rot=%d psp=%d psn=%d root=%d loc=0x%X",off_CAM,off_CAMM,off_ROT,off_PSP,off_PSN,off_ROOT,off_LOC);
                       FVector cl;FRotator cr;float cf;
                       bool cv=camVec(&cl,&cr,&cf);
@@ -2586,7 +2618,7 @@ jobs:
                       [g_Panel addSubview:hd];
                       [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
                       UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                      t.text=@"EZFN 12.61.0 fix85-locfix";
+                      t.text=@"EZFN 12.61.0 fix86-magloc";
                       t.textColor=UIColor.whiteColor;
                       t.font=[UIFont boldSystemFontOfSize:15];
                       t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
@@ -2835,7 +2867,7 @@ jobs:
                                   if(lobbyish()) strcat(srcs," LOBBY");
                                   if(g_PrevN>0) strcat(srcs," PREV");
                                   const char *vd=verdict();
-                                  g_Hud.text=[NSString stringWithFormat:@"%s  KROK %d/9\nP %d  R %d  L %d  E %d\nSRC %s  HEAP %d  LOC %s\nCAM %s  NZ %d  DC %d  ROT %s\nROOT %s  OBJ %d  VER %d/%d  CAR %d\nSAVE st=%d loc=0x%X rot=%d",vd,stage(),g_ActorN,realPawnN(),g_ActLive,g_EntN,srcs,g_ActSrcN,locs,cs,g_NZ,g_DC,rots,roots,gNum,g_VerOK,g_VerTot,g_CarrierN,g_ProgStage,off_LOC,off_ROT];
+                                  g_Hud.text=[NSString stringWithFormat:@"%s  KROK %d/9\nP %d  R %d  L %d  E %d\nSRC %s  HEAP %d  LOC %s\nCAM %s  NZ %d  DC %d  MG %.0f  ROT %s\nROOT %s  OBJ %d  VER %d/%d  CAR %d\nSAVE st=%d loc=0x%X rot=%d",vd,stage(),g_ActorN,realPawnN(),g_ActLive,g_EntN,srcs,g_ActSrcN,locs,cs,g_NZ,g_DC,locMag(off_LOC),rots,roots,gNum,g_VerOK,g_VerTot,g_CarrierN,g_ProgStage,off_LOC,off_ROT];
                                   if(!strcmp(vd,"BEDZIE RYSOWAC")) g_Hud.textColor=UIColor.systemGreenColor;
                                   else if(!strcmp(vd,"PAMIEC")||!strcmp(vd,"OBIEKTY")||!strcmp(vd,"NAZWY")||!strcmp(vd,"SWIAT")||!strcmp(vd,"AKTORZY")) g_Hud.textColor=UIColor.systemRedColor;
                                   else g_Hud.textColor=UIColor.systemYellowColor;
@@ -2857,7 +2889,8 @@ jobs:
           grep -q "resolveRootLoc" EzMenu.mm
           grep -q "compShape" EzMenu.mm
           grep -q "g_HasCam" EzMenu.mm
-          ! grep -q "fix84-rootloc" EzMenu.mm
+          grep -q "locMag" EzMenu.mm
+          ! grep -q "fix85-locfix" EzMenu.mm
       - name: build
         run: |
           set -euo pipefail
