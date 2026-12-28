@@ -58,9 +58,10 @@ jobs:
           enum{SK_IMAGE=0,SK_HEAP=1};
           enum{CAM_NONE=0,CAM_CACHE=1,CAM_SYNTH=2,CAM_ACTOR=3,CAM_WEAK=4};
           static int g_CamSrc=CAM_NONE;
-                  static uintptr_t* gChunks = nullptr;
-          static int gNum = 0;
-          static int gStride = 0x10;
+          
+               static void **gChunks=nullptr;
+          static int32_t gNum=0;
+          static int gStride=0x18;
 
           static bool g_FirstBox=false,g_Ready=false,g_Resolving=false,g_MemInit=false,g_ImgDone=false,g_PClp=false,g_PCWeak=false,g_Refreshing=false,g_ProgLoaded=false;
           static int g_ProgStage=0;
@@ -187,9 +188,6 @@ jobs:
           static uint8_t *gNames=nullptr;
           static int g_BS=16,g_LS=6,g_NStride=2;
           static char gNameBuf[1024];
-          static void **gChunks=nullptr;
-          static int32_t gNum=0;
-          static int gStride=0x18;
           static inline int lenOf(uint16_t h,int ls){if(h&1) return -1;int l=h>>ls;return(l<1||l>1000)?-1:l;}
           static bool NameTo(int32_t i,char *dst,size_t cap){
                       if(!gNames||i<0||cap<2) return false;
