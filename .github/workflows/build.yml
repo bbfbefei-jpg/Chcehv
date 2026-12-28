@@ -50,7 +50,7 @@ jobs:
           static bool g_Ready=false,g_Resolving=false,g_MemInit=false,g_ImgDone=false,g_PClp=false,g_PCWeak=false,g_Refreshing=false,g_CamOk=false;
           static volatile bool g_Force=false;
           static uint64_t g_LP=0,g_CamMgr=0,g_LocalPS=0,g_BestCh=0,g_GObjAddr=0;
-          static int g_ReadFails=0,g_Fails=0,g_ObjTries=0,g_VerOK=0,g_VerTot=0,g_BestSc=0,g_BestSt=0,g_EntN=0,g_Dry=0,g_CamBad=0,g_ObjLayout=0,g_ActorN=0,g_LocN=0;
+          static int g_ReadFails=0,g_Fails=0,g_ObjTries=0,g_VerOK=0,g_VerTot=0,g_BestSc=0,g_BestSt=0,g_EntN=0,g_Dry=0,g_CamBad=0,g_ObjLayout=0,g_ActorN=0,g_LocN=0,g_FarN=0;
           static time_t g_LastTry=0,g_IdxTime=0,g_RotLog=0,g_PawnTime=0,g_ListTime=0;
           static char g_Status[96]="start",g_LastErr[96]="",g_Info[96]="";
           static vm_map_t gTask=MACH_PORT_NULL;
@@ -627,17 +627,6 @@ jobs:
                                           i+=cnt;
                           }
                           free(buf);
-          }
-          static void scanObjsDirect(uint64_t *out,int maxObj,int *cnt,time_t dl){
-                          *cnt=0;
-                          if(!gChunks||!out) return;
-                          int n=maxObj<obj_limit()?maxObj:obj_limit();
-                          for(int i=0;i<n&&*cnt<256;i++){
-                                          if((i&0x1FF)==0&&time(NULL)>dl) break;
-                                          uint64_t o=obj_at(i);
-                                          if(o<0x10000||(o&7)) continue;
-                                          out[(*cnt)++]=o;
-                          }
           }
           static bool ObjectsFromSym(void){
                           for(int t=0;t<4;t++){
@@ -1308,10 +1297,9 @@ jobs:
                           },6000000,time(NULL)+25);
                           ezlog("skan pawnow n=%d obj=%d",g_ActorN,gNum);
                           if(g_ActorN==0){
-                                          uint64_t tmp[256]; int c=0;
-                                          scanObjsDirect(tmp,6000000,&c,time(NULL)+20);
-                                          for(int i=0;i<c&&g_ActorN<256;i++){
-                                                          uint64_t o=tmp[i];
+                                          for(int i=0;i<obj_limit()&&g_ActorN<256;i++){
+                                                          uint64_t o=obj_at(i);
+                                                          if(o<0x10000||(o&7)) continue;
                                                           if(!isPawnObj(o)) continue;
                                                           addPawn(o);
                                           }
@@ -1552,6 +1540,7 @@ jobs:
                           if(bestO>=0&&bestC>=1){off_PSN=bestO;ezlog("off_PSN=%d",bestO);}
           }
           static bool povAt(uint64_t mg,int32_t *po){
+                          FVector pl; bool hp=g_Pawn&&off_LOC>=0&&locSane(pl=PLocP(g_Pawn));
                           int32_t cand[16]; float sc[16]; int cn=0;
                           for(uint32_t o=0;o<0x2000&&cn<16;o+=4){
                                           float f=r<float>(mg+o+0x28);
@@ -1565,6 +1554,12 @@ jobs:
                                           if(f>=60&&f<=120) s+=2;
                                           if(fabsf(ro)<0.5f) s+=2;
                                           if(p>-80&&p<80) s+=1;
+                                          if(hp){
+                                                          float d=(l-pl).len();
+                                                          if(d>4000.f) continue;
+                                                          if(d<400.f) s+=4;
+                                                          else if(d<1200.f) s+=2;
+                                          }
                                           cand[cn]=(int32_t)o; sc[cn]=s; cn++;
                           }
                           int best=-1; float bs=-1;
@@ -1855,13 +1850,15 @@ jobs:
                           if(!g_Ready) return false;
                           FVector l; FRotator rot; float f;
                           bool ok=camVec(&l,&rot,&f);
-                          if(!ok){
-                                          if(++g_CamBad>=2){
-                                                          g_CamBad=0;
-                                                          g_CamMgr=0; off_CAM=-1; off_CAMM=-1;
-                                                          resolveCam();
-                                          }
-                                          if(!camVec(&l,&rot,&f)){
+                          bool far=false;
+                          if(ok&&g_Pawn&&off_LOC>=0){
+                                          FVector pl=PLocP(g_Pawn);
+                                          if(locSane(pl)&&(pl-l).len()>3000.f) far=true;
+                          }
+                          if(!ok||far){
+                                          if(far){g_CamMgr=0;off_CAM=-1;off_CAMM=-1;if(++g_FarN%30==1)ezlog("kamera daleko od pawna");}
+                                          if(++g_CamBad>=2){g_CamBad=0;resolveCam();}
+                                          if(far||!camVec(&l,&rot,&f)){
                                                           if(!camFallback(&l,&rot,&f)){g_CamOk=false;return false;}
                                           }
                                           g_CamOk=true;
@@ -1983,16 +1980,16 @@ jobs:
                           float W=g_Bounds.size.width>1?g_Bounds.size.width:UIScreen.mainScreen.bounds.size.width;
                           float fpx=focalPx(W);
                           float cone=g_Cfg.fov*0.5f;
-                          int prj=0;
+                          int prj=0,far=0;
                           for(int i=0;i<n;i++){
                                           uint64_t pw=ls[i];
                                           FVector bs=PLocP(pw);
                                           if(!locSane(bs)) continue;
                                           float di=(bs-g_CL).len()/100;
-                                          if(di>g_Cfg.distMax) continue;
+                                          prj++;
+                                          if(di>g_Cfg.distMax){far++;continue;}
                                           float sx,sy,bx,by;
                                           if(!W2S(bs+FVector(0,0,90),&sx,&sy)||!W2S(bs-FVector(0,0,90),&bx,&by)) continue;
-                                          prj++;
                                           float y1=sy,y2=by;
                                           if(y2<y1){float t=y1;y1=y2;y2=t;}
                                           float hg=y2-y1;
@@ -2029,12 +2026,12 @@ jobs:
                                           g_Dry=0;
                                           g_CamMgr=0; off_CAM=-1; off_CAMM=-1;
                                           if(sanePawns()<3){off_LOC=-1;off_ROOT=-1;g_LocN=0;dropLoc();}
-                                          ezlog("ESP puste - heal prj=%d",prj);
+                                          ezlog("ESP puste - heal prj=%d far=%d",prj,far);
                                           dispatch_async(dispatch_get_global_queue(0,0),^{resolve();});
                           } else if(g_EntN>0) g_Dry=0;
                           float cd=-1;
                           if(g_Pawn){FVector pl=PLocP(g_Pawn);if(locSane(pl)) cd=(pl-g_CL).len();}
-                          snprintf(g_Info,sizeof(g_Info),"p=%d ent=%d prj=%d sane=%d loc=%d cam=%.0f rot=%d",g_ActorN,g_EntN,prj,sanePawns(),off_LOC,cd,off_ROT);
+                          snprintf(g_Info,sizeof(g_Info),"p=%d ent=%d prj=%d far=%d sane=%d cam=%.0f rot=%d",g_ActorN,g_EntN,prj,far,sanePawns(),cd,off_ROT);
                           if(g_Cfg.aim&&best&&(!g_Panel||g_Panel.hidden)){
                                           FVector ap=AimPt(best);
                                           if(locSane(ap)){
@@ -2204,7 +2201,7 @@ jobs:
                           [g_Panel addSubview:hd];
                           [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
                           UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                          t.text=@"EZFN 12.61.0 fix61";
+                          t.text=@"EZFN 12.61.0 fix62";
                           t.textColor=UIColor.whiteColor;
                           t.font=[UIFont boldSystemFontOfSize:15];
                           t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
