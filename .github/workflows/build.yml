@@ -1178,8 +1178,8 @@ jobs:
                       off_LOC=bLo;
                       if(off_ROOT>0) recomputeRoots();
                       ezlog("rootloc ro=%d lo=0x%X sane=%d dc=%d sp=%.0f cam=%d",bRo,bLo,bSane,bDc,bSp,bCam?1:0);
-                      saveLoc(off_LOC,off_ROOT>0?off_ROOT:-1);
-                      saveProg();
+                  //  saveLoc(off_LOC,off_ROOT>0?off_ROOT:-1);
+                  //  saveProg();
                       return true;
           }
           static int32_t rootProbe(uint64_t p){
@@ -1215,6 +1215,9 @@ jobs:
                       if(best) ezlog("anchor2 %p d=%.0f",(void*)best,bd);
                       return best;
           }
+          static float locScore(int off) { return off > 0 ? 1.0f : -1e9f; }
+          static bool locAccept(int off) { if (off <= 0) return false; off_LOC = off; return true; }
+
           static bool locDirect(void){
                       if(!g_Pawn||g_CarrierN<1) return false;
                       if(off_ROOT<0){int32_t rp=rootProbe(g_Pawn);if(rp>0){off_ROOT=rp;ezlog("root probe=%d",rp);}}
