@@ -2055,9 +2055,6 @@ jobs:
           static void resolve(void){
                       if(g_Resolving) return;
                       g_Resolving=true;
-                     <｜begin▁of▁sentence｜>
-
-
                       g_LastTry=time(NULL);
                       if(g_Force){g_Force=false;resetOffsets();ezlog("--- FORCE");}
                       if(off_ROOT_CACHE<0) loadRoot();
