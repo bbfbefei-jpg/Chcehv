@@ -1124,9 +1124,9 @@ jobs:
                                               if(!actorLocAt(g_Pawn,rt[r],o,&v)) continue;
                                               if(hc&&(v-cam).len()>6000.f) continue;
                                               off_LOC=(int32_t)o;
-                                             saveLoc(off_LOC,off_ROOT);
-                                             // g_LocN=g_ActorN;
-                                             // ezlog("loc DIRECT 0x%X rt=%d hc=%d",o,rt[r],hc?1:0);
+                                           // saveLoc(off_LOC,off_ROOT);
+                                           // g_LocN=g_ActorN;
+                                              ezlog("loc DIRECT 0x%X rt=%d hc=%d",o,rt[r],hc?1:0);
                                               return true;
                                   }
                       }
