@@ -18,8 +18,15 @@ jobs:
       - name: sdk
         run: |
           set -euo pipefail
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git sdks
-          cd sdks && git sparse-checkout set iPhoneOS14.5.sdk
+          ok=0
+          for i in 1 2 3; do
+            rm -rf sdks
+            if git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git sdks; then ok=1; break; fi
+            sleep 3
+          done
+          test "$ok" = "1"
+          cd sdks
+          git sparse-checkout set iPhoneOS14.5.sdk
           test -d iPhoneOS14.5.sdk/System/Library/Frameworks
       - name: src
         run: |
@@ -402,6 +409,18 @@ jobs:
           static bool is_cdo(uint64_t o){const char *n=NameEntry(r<int32_t>(o+0x18));return n&&!strncmp(n,"Default__",9);}
           static bool PCOk(uint64_t o){if(!o||(o&7)||!HeapHas(o)) return false;const char *c=cls_name(o);return !c||strstr(c,"Controller");}
           static int32_t rootOf(uint64_t p){for(int i=0;i<g_ActorN;i++) if(g_ActorPawns[i]==p) return g_ActorRoot[i];return off_ROOT;}
+          static void recomputeRoots(void){
+                      if(off_ROOT<=0) return;
+                      for(int i=0;i<g_ActorN;i++){
+                                  if(g_ActorRoot[i]>0) continue;
+                                  uint64_t q=r<uint64_t>(g_ActorPawns[i]+off_ROOT);
+                                  if(q>0x10000&&!(q&7)&&HeapHas(q)) g_ActorRoot[i]=off_ROOT;
+                      }
+                      for(int i=0;i<g_CarrierN;i++){
+                                  if(g_CarrierRoot[i]>0) continue;
+                                  g_CarrierRoot[i]=off_ROOT;
+                      }
+          }
           static inline bool locNonZero(const FVector &v){return fabsf(v.x)+fabsf(v.y)+fabsf(v.z)>1.f;}
           static bool locSane(const FVector &l){return l.ok()&&locNonZero(l)&&fabsf(l.x)<300000&&fabsf(l.y)<300000&&l.z>-20000&&l.z<60000;}
           static bool actorLocAt(uint64_t p,int32_t ro,int32_t off,FVector *out){
@@ -416,13 +435,15 @@ jobs:
           static FVector PLocP(uint64_t p){
                       if(!p||off_LOC<0) return FVector(1e9f,1e9f,1e9f);
                       FVector v;
-                      if(actorLocAt(p,rootOf(p),off_LOC,&v)) return v;
+                      int32_t ro=rootOf(p);
+                      if(actorLocAt(p,ro,off_LOC,&v)) return v;
+                      if(ro!=off_ROOT&&off_ROOT>0&&actorLocAt(p,off_ROOT,off_LOC,&v)) return v;
                       return FVector(1e9f,1e9f,1e9f);
           }
           static void buildCarriers(void){
                       g_CarrierN=0;
                       for(int i=0;i<g_ActorN&&g_CarrierN<96;i++){g_Carrier[g_CarrierN]=g_ActorPawns[i];g_CarrierRoot[g_CarrierN]=g_ActorRoot[i];g_CarrierCDO[g_CarrierN]=g_ActorCDO[i];g_CarrierN++;}
-                      for(int i=0;i<g_LocActorN&&g_CarrierN<96;i++){g_Carrier[g_CarrierN]=g_LocActors[i];g_CarrierRoot[g_CarrierN]=-1;g_CarrierCDO[g_CarrierN]=0;g_CarrierN++;}
+                      for(int i=0;i<g_LocActorN&&g_CarrierN<96;i++){g_Carrier[g_CarrierN]=g_LocActors[i];g_CarrierRoot[g_CarrierN]=off_ROOT>0?off_ROOT:-1;g_CarrierCDO[g_CarrierN]=0;g_CarrierN++;}
           }
           static int realCarrierN(void){int n=0;for(int i=0;i<g_CarrierN;i++) if(!g_CarrierCDO[i]) n++;return n;}
           static int locDistinct(int32_t off,int *sane){
@@ -522,10 +543,10 @@ jobs:
                       if(off<=0) return false;
                       uint64_t c=r<uint64_t>(o+off);
                       if(c<0x10000||(c&7)||!HeapHas(c)) return false;
-                      if(r<uint64_t>(c+0x20)!=o) return false;
+                      if(r<uint64_t>(c+0x20)!=o&&r<uint64_t>(c+0x28)!=o) return false;
                       const char *cn=cls_name(c);
                       if(!cn) return false;
-                      if(!strstr(cn,"Component")&&!strstr(cn,"Scene")&&!strstr(cn,"Root")&&!strstr(cn,"Physics")&&!strstr(cn,"Body")&&!strstr(cn,"Collision")&&!strstr(cn,"Mesh")&&!strstr(cn,"Capsule")) return false;
+                      if(!strstr(cn,"Component")&&!strstr(cn,"Scene")&&!strstr(cn,"Root")&&!strstr(cn,"Physics")&&!strstr(cn,"Body")&&!strstr(cn,"Collision")&&!strstr(cn,"Mesh")&&!strstr(cn,"Capsule")&&!strstr(cn,"Transform")) return false;
                       if(off_LOC>0){FVector l=r<FVector>(c+off_LOC);if(!locSane(l)) return false;}
                       return true;
           }
@@ -849,8 +870,8 @@ jobs:
                       if(!locSane(p)) return true;
                       float pr=cr.pitch*(float)M_PI/180,yr=cr.yaw*(float)M_PI/180;
                       FVector fw(cosf(pr)*cosf(yr),cosf(pr)*sinf(yr),sinf(pr)),
-                                  rt(-sinf(yr),cosf(yr),0),
-                                  up(fw.y*rt.z-fw.z*rt.y,fw.z*rt.x-fw.x*rt.z,fw.x*rt.y-fw.y*rt.x);
+                              rt(-sinf(yr),cosf(yr),0),
+                              up(fw.y*rt.z-fw.z*rt.y,fw.z*rt.x-fw.x*rt.z,fw.x*rt.y-fw.y*rt.x);
                       FVector d=p-cl;
                       float z=d.x*fw.x+d.y*fw.y+d.z*fw.z;
                       if(z<20.f) return false;
@@ -1076,7 +1097,70 @@ jobs:
                       }
                       return best;
           }
-          /* FIX82: anchor po najblizszym pawnie, LOC bezposrednio, obejscie roota */
+          /* FIX84: dwupoziomowe szukanie root+loc */
+          static bool compShape(uint64_t c,uint64_t owner){
+                      if(c<0x10000||(c&7)||!HeapHas(c)) return false;
+                      if(!ObjShape(c)) return false;
+                      const char *n=cls_name(c);
+                      if(!n) return false;
+                      if(strstr(n,"Class")||strstr(n,"Package")||strstr(n,"Function")) return false;
+                      if(r<uint64_t>(c+0x20)!=owner) return false;
+                      return true;
+          }
+          static int pairEval(uint64_t *c,int n,int32_t ro,int32_t lo,float *sp,int *dc){
+                      int sane=0;*dc=0;FVector cell[16];
+                      for(int i=0;i<n;i++){
+                                  uint64_t q=ro>=0?r<uint64_t>(c[i]+ro):c[i];
+                                  if(ro>=0&&!compShape(q,c[i])) continue;
+                                  FVector v=r<FVector>(q+lo);
+                                  if(!locSane(v)) continue;
+                                  sane++;
+                                  bool seen=false;
+                                  for(int k=0;k<*dc;k++) if((v-cell[k]).len()<200.f){seen=true;break;}
+                                  if(!seen&&*dc<16) cell[(*dc)++]=v;
+                      }
+                      *sp=0;
+                      for(int a=0;a<*dc;a++) for(int b=a+1;b<*dc;b++){float d=(cell[a]-cell[b]).len();if(d>*sp) *sp=d;}
+                      return sane;
+          }
+          static bool resolveRootLoc(void){
+                      uint64_t c[16];int n=0;
+                      for(int i=0;i<g_ActorN&&n<16;i++){
+                                  if(g_ActorCDO[i]) continue;
+                                  uint64_t p=g_ActorPawns[i];
+                                  if(!p||!isPawnObj(p)) continue;
+                                  c[n++]=p;
+                      }
+                      if(n<2) return false;
+                      int lim=n<10?n:10;
+                      int32_t roots[26];int rn=0;
+                      for(uint32_t ro=0x80;ro<0x800&&rn<24;ro+=8){
+                                  int ok=0;
+                                  for(int i=0;i<lim;i++) if(compShape(r<uint64_t>(c[i]+ro),c[i])) ok++;
+                                  if(ok*2>=lim) roots[rn++]=(int32_t)ro;
+                      }
+                      roots[rn++]=-1;
+                      time_t dl=time(NULL)+20;
+                      int32_t bRo=-1,bLo=-1;int bSane=0,bDc=0;float bSp=0;
+                      for(int r=0;r<rn;r++){
+                                  for(uint32_t lo=0x40;lo<0x800;lo+=4){
+                                              if(time(NULL)>dl&&bLo>0) break;
+                                              int dc=0;float sp=0;
+                                              int sane=pairEval(c,lim,roots[r],(int32_t)lo,&sp,&dc);
+                                              if(sane<2||dc<2||sp<80.f) continue;
+                                              if(sane>bSane||(sane==bSane&&sp>bSp)){bSane=sane;bSp=sp;bDc=dc;bRo=roots[r];bLo=(int32_t)lo;}
+                                  }
+                                  if(bSane>=lim&&bSp>600.f) break;
+                      }
+                      if(bLo<=0) return false;
+                      if(bRo>0) off_ROOT=bRo;
+                      off_LOC=bLo;
+                      if(off_ROOT>0) recomputeRoots();
+                      ezlog("rootloc ro=%d lo=0x%X sane=%d dc=%d sp=%.0f",bRo,bLo,bSane,bDc,bSp);
+                      saveLoc(off_LOC,off_ROOT>0?off_ROOT:-1);
+                      saveProg();
+                      return true;
+          }
           static int32_t rootProbe(uint64_t p){
                       if(!p) return -1;
                       for(uint32_t o=0x20;o<0x400;o+=8){
@@ -1093,8 +1177,8 @@ jobs:
                       return -1;
           }
           static uint64_t pickAnchor2(void){
-                      uint64_t best=0; float bd=1e9f;
-                      FVector cam; bool hc=camLocFresh(&cam,nullptr);
+                      uint64_t best=0;float bd=1e9f;
+                      FVector cam;bool hc=camLocFresh(&cam,nullptr);
                       for(int i=0;i<g_ActorN&&i<256;i++){
                                   uint64_t p=g_ActorPawns[i];
                                   if(!p||g_ActorCDO[i]) continue;
@@ -1106,14 +1190,13 @@ jobs:
                                   float d=(hc&&locSane(v))?(v-cam).len():0.f;
                                   if(d<bd){bd=d;best=p;}
                       }
-                      if(!best) for(int i=0;i<g_ActorN&&i<256;i++)
-                                  if(g_ActorPawns[i]&&!g_ActorCDO[i]){best=g_ActorPawns[i];break;}
+                      if(!best) for(int i=0;i<g_ActorN&&i<256;i++) if(g_ActorPawns[i]&&!g_ActorCDO[i]){best=g_ActorPawns[i];break;}
                       if(best) ezlog("anchor2 %p d=%.0f",(void*)best,bd);
                       return best;
           }
           static bool locDirect(void){
                       if(!g_Pawn||g_CarrierN<1) return false;
-                      FVector cam; bool hc=camLocFresh(&cam,nullptr);
+                      FVector cam;bool hc=camLocFresh(&cam,nullptr);
                       if(off_ROOT<0){int32_t rp=rootProbe(g_Pawn);if(rp>0){off_ROOT=rp;ezlog("root probe=%d",rp);}}
                       int32_t rt[3]={0,off_ROOT,rootOf(g_Pawn)};
                       for(int r=0;r<3;r++){
@@ -1124,8 +1207,6 @@ jobs:
                                               if(!actorLocAt(g_Pawn,rt[r],o,&v)) continue;
                                               if(hc&&(v-cam).len()>6000.f) continue;
                                               off_LOC=(int32_t)o;
-                                           // saveLoc(off_LOC,off_ROOT);
-                                           // g_LocN=g_ActorN;
                                               ezlog("loc DIRECT 0x%X rt=%d hc=%d",o,rt[r],hc?1:0);
                                               return true;
                                   }
@@ -1176,10 +1257,10 @@ jobs:
                       if(!gChunks||gNum<0x200) return 2;
                       if(!gNames) return 3;
                       if(!g_World&&realPawnN()==0) return 4;
-                      if(!g_Level&&off_LACT<=0) return 5;
-                      if(g_ActorN<1) return 6;
-                      if(off_LOC<0) return 7;
-                      if(off_CAM<0) return 8;
+                      if(g_ActorN<1) return 5;
+                      if(off_LOC<0) return 6;
+                      if(!g_Pawn) return 7;
+                      if(off_CAM<0&&g_CamSrc==CAM_NONE) return 8;
                       return 9;
           }
           static void saveProg(void){
@@ -1299,10 +1380,10 @@ jobs:
                       if(off_WLVL<0) off_WLVL=wo;
                       if(off_LACT<0) off_LACT=find_actor_arr(lvl);
                       ezlog("world/level z aktora act=%d",off_LACT);
-                      return off_LACT>=0;
+                      return true;
           }
           static bool findLevel(void){
-                      if(g_Level&&off_LACT>=0&&cls_has(g_Level,"Level")) return true;
+                      if(g_Level&&cls_has(g_Level,"Level")){if(off_LACT<0) off_LACT=find_actor_arr(g_Level);return true;}
                       g_Level=0;
                       if(g_Pawn&&deriveWorldLevel(g_Pawn)) return true;
                       for(int i=0;i<g_ActorN&&i<12;i++) if(deriveWorldLevel(g_ActorPawns[i])) return true;
@@ -1313,7 +1394,7 @@ jobs:
                                               if(l>0x10000&&!(l&7)&&cls_has(l,"Level")){
                                                           g_Level=l;off_WLVL=a;
                                                           if(off_LACT<0) off_LACT=find_actor_arr(g_Level);
-                                                          if(off_LACT>=0) return true;
+                                                          return true;
                                               }
                                   }
                       }
@@ -1325,10 +1406,9 @@ jobs:
                                               if(strstr(c,"Script")||strstr(c,"Streaming")||strstr(c,"Collection")||strstr(c,"Data")||strstr(c,"Settings")) return;
                                               if(!ObjShape(o)) return;
                                               int32_t a=find_actor_arr(o);
-                                              if(a<0) return;
                                               g_Level=o;off_LACT=a;off_WLVL=-1;
                                               ezlog("level global off_LACT=%d",a);
-                                  },obj_limit(),time(NULL)+8);
+                                  },obj_limit(),time(NULL)+15);
                                   if(g_Level) return true;
                       }
                       return false;
@@ -1353,20 +1433,19 @@ jobs:
                       g_World=old;
           }
           static int32_t find_actor_arr(uint64_t lvl){
-                      for(uint32_t o=0x20;o<0x800;o+=8){
+                      for(uint32_t o=0x20;o<0x1000;o+=8){
                                   uint64_t d=r<uint64_t>(lvl+o);
                                   int32_t num=r<int32_t>(lvl+o+8),mx=r<int32_t>(lvl+o+0xC);
-                                  if(d<0x10000||(d&7)||mx<1||mx>0x40000||num<0||num>mx||!HeapHas(d)) continue;
-                                  if(num<6) continue;
-                                  bool ok=false;
-                                  uint64_t f=r<uint64_t>(d);
-                                  if(f>=0x10000&&!(f&7)&&HeapHas(f)&&ObjShape(f)){const char *c=cls_name(f);if(c&&strstr(c,"Actor")) ok=true;}
-                                  if(!ok&&num>=2){
-                                              uint64_t f2=r<uint64_t>(d+8);
-                                              if(f2>=0x10000&&!(f2&7)&&HeapHas(f2)&&ObjShape(f2)){const char *c2=cls_name(f2);if(c2&&strstr(c2,"Actor")) ok=true;}
+                                  if(d<0x10000||(d&7)||mx<1||mx>0x100000||num<1||num>mx||!HeapHas(d)) continue;
+                                  int ok=0;
+                                  for(int i=0;i<8&&i<num;i++){
+                                              uint64_t e=r<uint64_t>(d+(uint64_t)i*8);
+                                              if(e<0x10000||(e&7)||!HeapHas(e)||!ObjShape(e)) continue;
+                                              const char *c=cls_name(e);
+                                              if(c&&strstr(c,"Actor")){ok+=2;continue;}
+                                              if(c) ok++;
                                   }
-                                  if(!ok) continue;
-                                  return (int32_t)o;
+                                  if(ok>=2) return (int32_t)o;
                       }
                       return -1;
           }
@@ -1386,7 +1465,7 @@ jobs:
                       for(int i=0;i<g_ActorN;i++) if(g_ActorPawns[i]==o) return false;
                       uint8_t cd=is_cdo(o)?1:0;
                       int32_t ro=findRootComp(o);
-                      if(ro>0&&off_ROOT<0) off_ROOT=ro;
+                      if(ro>0&&off_ROOT<0){off_ROOT=ro;recomputeRoots();}
                       int slot=g_ActorN;
                       if(slot>=256){
                                   if(cd) return false;
@@ -1411,7 +1490,7 @@ jobs:
                       for(int i=0;i<g_ActorN;i++) if(g_ActorPawns[i]==g_Pawn) return;
                       if(g_ActorN>=256) return;
                       int32_t ro=off_ROOT>0?off_ROOT:findRootComp(g_Pawn);
-                      if(ro>0&&off_ROOT<0) off_ROOT=ro;
+                      if(ro>0&&off_ROOT<0){off_ROOT=ro;recomputeRoots();}
                       g_ActorPawns[g_ActorN]=g_Pawn;g_ActorRoot[g_ActorN]=ro;g_ActorCDO[g_ActorN]=is_cdo(g_Pawn)?1:0;g_ActorN++;
           }
           static int outerWorldish(uint64_t o){
@@ -1456,8 +1535,8 @@ jobs:
                                                           if(ok<8) continue;
                                                           int sc=live*80+real*30+pawns*10+ok;
                                                           if(pawns>=1||ok>=24){
-                                                                      if(sc<scA){scA=sc;sA=d;nA=num;rA=real;lA=live;}
-                                                          } else if(sc<scB){scB=sc;sB=d;nB=num;rB=real;lB=live;}
+                                                                      if(sc>scA){scA=sc;sA=d;nA=num;rA=real;lA=live;}
+                                                          } else if(sc>scB){scB=sc;sB=d;nB=num;rB=real;lB=live;}
                                               }
                                   }
                       }
@@ -1570,7 +1649,7 @@ jobs:
                       if(!ln) return false;
                       int32_t l=ln.intValue;
                       int32_t rt=rn?rn.intValue:off_ROOT_CACHE;
-                      if(l<=0||rt<=0) return false;
+                      if(l<=0) return false;
                       int32_t po=off_LOC,pr=off_ROOT;
                       off_LOC=l;off_ROOT=rt;
                       int nz=offNonZero(l);
@@ -1580,7 +1659,7 @@ jobs:
                                   ezlog("cache loc zly nz=%d dc=%d sn=%d sp=%.0f",nz,dc,sn,sp);
                                   off_LOC=po;off_ROOT=pr;return false;
                       }
-                      off_LOC=l;off_ROOT=rt;
+                      if(off_ROOT>0) recomputeRoots();
                       if(!g_Pawn){uint64_t a=pickAnchor2();if(a&&locSane(PLocP(a))) g_Pawn=a;}
                       ezlog("cache loc dobry %d nz=%d dc=%d sp=%.0f",l,nz,dc,sp);
                       return true;
@@ -1647,6 +1726,7 @@ jobs:
                       if(!lobbyish()&&real>=3&&nz<2&&sp<60.f) return false;
                       off_LOC=o;
                       if(off_ROOT<0) for(int i=0;i<g_ActorN;i++) if(g_ActorRoot[i]>0){off_ROOT=g_ActorRoot[i];break;}
+                      if(off_ROOT>0) recomputeRoots();
                       if(!g_Pawn){uint64_t a=pickAnchor2();if(a&&locSane(PLocP(a))) g_Pawn=a;}
                       saveLoc(off_LOC,off_ROOT);
                       saveProg();
@@ -1657,33 +1737,23 @@ jobs:
                       buildCarriers();
                       if(g_CarrierN<1) return false;
                       if(loadLocCache()) return true;
+                      if(resolveRootLoc()) return true;
                       uint64_t anchor=g_Pawn?g_Pawn:pickAnchorPawn();
+                      if(off_ROOT<0&&anchor){int32_t rp=rootProbe(anchor);if(rp>0){off_ROOT=rp;recomputeRoots();ezlog("root probe=%d",rp);}}
                       if(anchor){
-                                  int32_t lc=locFromCamOn(anchor,rootOf(anchor));
+                                  int32_t lc=locFromCamOn(anchor,off_ROOT>0?off_ROOT:-1);
                                   if(lc>0&&locAccept(lc)) return true;
                       }
-                      if(locDirect()) return true;
+                      if(locDirect()){if(off_ROOT>0) recomputeRoots();return true;}
                       probeLocOffsets();
                       int32_t best=-1;float bs=-1e8f;
-                      for(int i=0;i<g_ProbeN;i++){
-                                  float s=locScore(g_Probe[i].off);
-                                  if(s>bs){bs=s;best=g_Probe[i].off;}
-                      }
-                      for(size_t i=0;i<sizeof(LOC_SEEDS)/sizeof(LOC_SEEDS[0]);i++){
-                                  int32_t s=LOC_SEEDS[i];
-                                  if(s==off_LOC) continue;
-                                  float v=locScore(s);
-                                  if(v>bs){bs=v;best=s;}
-                      }
+                      for(int i=0;i<g_ProbeN;i++){float s=locScore(g_Probe[i].off);if(s>bs){bs=s;best=g_Probe[i].off;}}
+                      for(size_t i=0;i<sizeof(LOC_SEEDS)/sizeof(LOC_SEEDS[0]);i++){int32_t s=LOC_SEEDS[i];if(s==off_LOC) continue;float v=locScore(s);if(v>bs){bs=v;best=s;}}
                       ezlog("loc best=0x%X score=%.0f",best,bs);
                       if(best>0&&bs>-1e8f&&locAccept(best)) return true;
                       for(int i=0;i<g_ProbeN;i++) if(locAccept(g_Probe[i].off)) return true;
-                      for(size_t i=0;i<sizeof(LOC_SEEDS)/sizeof(LOC_SEEDS[0]);i++){
-                                  int32_t s=LOC_SEEDS[i];
-                                  if(s==off_LOC) continue;
-                                  if(locAccept(s)){ezlog("loc z seeda 0x%X",s);return true;}
-                      }
-                      if(locDirect()) return true;
+                      for(size_t i=0;i<sizeof(LOC_SEEDS)/sizeof(LOC_SEEDS[0]);i++){int32_t s=LOC_SEEDS[i];if(s==off_LOC) continue;if(locAccept(s)){ezlog("loc z seeda 0x%X",s);return true;}}
+                      if(locDirect()){if(off_ROOT>0) recomputeRoots();return true;}
                       return false;
           }
           static void guessPSPawnOff(void){
@@ -1924,13 +1994,13 @@ jobs:
                       findLevel();
                       if(!g_Pawn){uint64_t p=pawnFromAnyPS();if(p){g_Pawn=p;g_PawnTime=time(NULL);ensureSelf();deriveWorldLevel(p);}}
                       if(g_Pawn) ensureSelf();
-                      if(off_ROOT<0&&g_Pawn){int32_t ro=findRootComp(g_Pawn);if(ro>0) off_ROOT=ro;}
+                      if(off_ROOT<0&&g_Pawn){int32_t ro=findRootComp(g_Pawn);if(ro>0){off_ROOT=ro;recomputeRoots();}}
                       strcpy(g_Status,"kamera");
                       resolveCam();
                       pawnsFromLevel();
                       if(off_LACT<0&&g_Level) off_LACT=find_actor_arr(g_Level);
                       buildCarriers();
-                      ezlog("carriers=%d real=%d",g_CarrierN,realCarrierN());
+                      ezlog("carriers=%d real=%d root=%d",g_CarrierN,realCarrierN(),off_ROOT);
                       strcpy(g_Status,"lokalizacja");
                       if(off_LOC<0){if(!discoverLoc()) ezlog("loc FAIL");}
                       else {
@@ -1985,9 +2055,11 @@ jobs:
                       if(!gChunks||gNum<0x200) return "OBIEKTY";
                       if(!gNames) return "NAZWY";
                       if(g_ActorN<1) return "AKTORZY";
-                      if(!g_World&&realPawnN()==0) return "SWIAT";
                       if(off_LOC<0) return "LOC";
+                      if(!g_Pawn) return "PAWN";
+                      if(off_ROOT<0) return "ROOT";
                       if(!camLocFresh(nullptr,nullptr)&&g_CamSrc==CAM_NONE) return "KAMERA";
+                      if(off_ROT<0) return "ROT";
                       if(g_EntN<1&&realPawnN()>0) return "RZUT";
                       if(g_EntN<1) return "PUSTO";
                       return "BEDZIE RYSOWAC";
@@ -2045,7 +2117,7 @@ jobs:
                                   }
                                   if(g_Cfg.name&&e->lb[0]){
                                               [[NSString stringWithUTF8String:e->lb] drawAtPoint:CGPointMake(e->x1,e->y1-14)
-                                                          withAttributes:@{NSFontAttributeName:[UIFont boldSystemFontOfSize:10],NSForegroundColorAttributeName:co}];
+                                                                                          withAttributes:@{NSFontAttributeName:[UIFont boldSystemFontOfSize:10],NSForegroundColorAttributeName:co}];
                                   }
                       }
                       if(g_Cfg.hud){
@@ -2161,8 +2233,8 @@ jobs:
           static bool W2S(const FVector &p,float *sx,float *sy){
                       float pr=g_CR.pitch*(float)M_PI/180,yr=g_CR.yaw*(float)M_PI/180;
                       FVector fw(cosf(pr)*cosf(yr),cosf(pr)*sinf(yr),sinf(pr)),
-                                  rt(-sinf(yr),cosf(yr),0),
-                                  up(fw.y*rt.z-fw.z*rt.y,fw.z*rt.x-fw.x*rt.z,fw.x*rt.y-fw.y*rt.x);
+                              rt(-sinf(yr),cosf(yr),0),
+                              up(fw.y*rt.z-fw.z*rt.y,fw.z*rt.x-fw.x*rt.z,fw.x*rt.y-fw.y*rt.x);
                       FVector d=p-g_CL;
                       float z=d.x*fw.x+d.y*fw.y+d.z*fw.z;
                       if(z<40) return false;
@@ -2235,11 +2307,12 @@ jobs:
                       int rc=realCarrierN();
                       g_NZ=nz;g_DC=dc;
                       bool lb=lobbyish();
-                      bool badLoc=(nz<1)||(nz>=4&&dc<2)||(!lb&&rc>=3&&sp<150.f);
+                      bool hardBad=(nz<1)||(nz>=4&&dc<2)||(!lb&&rc>=3&&sp<150.f);
+                      bool badLoc=hardBad;
                       if(g_EntN>0&&nz>0) badLoc=false;
-                      if(realPawnN()>0&&n==0) badLoc=true;
+                      if(realPawnN()>0&&n==0&&hardBad) badLoc=true;
                       if(g_ActorN>0&&badLoc){
-                                  if(++g_BadT>=3){
+                                  if(++g_BadT>=4){
                                               g_BadT=0;
                                               if(!g_Resolving&&time(NULL)-g_LastTry>4){
                                                           off_LOC=-1;off_ROOT=-1;dropLoc();
@@ -2319,7 +2392,7 @@ jobs:
           static void selfTest(void){
                       g_STRun++;
                       ezlog("======== SELF TEST #%d ========",g_STRun);
-                      ezlog("build fix83-cache prog=%d",g_ProgStage);
+                      ezlog("build fix84-rootloc prog=%d",g_ProgStage);
                       ezlog("1 MEM init=%d segs=%d heap=%d",g_MemInit,gSegCount,g_HN);
                       ezlog("2 OBJ chunks=%p num=%d stride=0x%X ver=%d/%d lay=%d",gChunks,gNum,gStride,g_VerOK,g_VerTot,g_ObjLayout);
                       ezlog("3 NAME ptr=%p sane=%d",gNames,gNames?NamesSane():0);
@@ -2328,7 +2401,7 @@ jobs:
                       for(int i=0;i<g_ActorN&&i<10;i++){
                                   const char *c=cls_name(g_ActorPawns[i]);
                                   FVector l=PLocP(g_ActorPawns[i]);
-                                  ezlog("   pawn[%d] %p cls=%s rk=%d cdo=%d loc=%.0f/%.0f/%.0f",i,(void*)g_ActorPawns[i],c?c:"?",pawnRank(c),g_ActorCDO[i],l.x,l.y,l.z);
+                                  ezlog("   pawn[%d] %p cls=%s rk=%d cdo=%d root=%d loc=%.0f/%.0f/%.0f",i,(void*)g_ActorPawns[i],c?c:"?",pawnRank(c),g_ActorCDO[i],g_ActorRoot[i],l.x,l.y,l.z);
                       }
                       int nzA=offNonZero(off_LOC);
                       int snA=0;float spA=locSpreadOf(off_LOC,&snA);
@@ -2501,7 +2574,7 @@ jobs:
                       [g_Panel addSubview:hd];
                       [hd addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
                       UILabel *t=[[UILabel alloc] initWithFrame:CGRectMake(12,4,pw-60,20)];
-                      t.text=@"EZFN 12.61.0 fix83-cache";
+                      t.text=@"EZFN 12.61.0 fix84-rootloc";
                       t.textColor=UIColor.whiteColor;
                       t.font=[UIFont boldSystemFontOfSize:15];
                       t.autoresizingMask=UIViewAutoresizingFlexibleWidth;
@@ -2743,12 +2816,14 @@ jobs:
                                   if(off_LOC<0) strcpy(locs,"-"); else snprintf(locs,sizeof(locs),"0x%X",off_LOC);
                                   char rots[16];
                                   if(off_ROT<0) strcpy(rots,"-"); else snprintf(rots,sizeof(rots),"%d",off_ROT);
+                                  char roots[16];
+                                  if(off_ROOT<0) strcpy(roots,"-"); else snprintf(roots,sizeof(roots),"%d",off_ROOT);
                                   char srcs[24];
                                   if(g_ActHeap) strcpy(srcs,"heap"); else if(off_LACT>0) strcpy(srcs,"level"); else strcpy(srcs,"-");
                                   if(lobbyish()) strcat(srcs," LOBBY");
                                   if(g_PrevN>0) strcat(srcs," PREV");
                                   const char *vd=verdict();
-                                  g_Hud.text=[NSString stringWithFormat:@"%s  KROK %d/9\nP %d  R %d  L %d  E %d\nSRC %s  HEAP %d  LOC %s\nCAM %s  NZ %d  DC %d  ROT %s\nOBJ %d  VER %d/%d  CAR %d\nSAVE st=%d loc=0x%X rot=%d",vd,stage(),g_ActorN,realPawnN(),g_ActLive,g_EntN,srcs,g_ActSrcN,locs,cs,g_NZ,g_DC,rots,gNum,g_VerOK,g_VerTot,g_CarrierN,g_ProgStage,off_LOC,off_ROT];
+                                  g_Hud.text=[NSString stringWithFormat:@"%s  KROK %d/9\nP %d  R %d  L %d  E %d\nSRC %s  HEAP %d  LOC %s\nCAM %s  NZ %d  DC %d  ROT %s\nROOT %s  OBJ %d  VER %d/%d  CAR %d\nSAVE st=%d loc=0x%X rot=%d",vd,stage(),g_ActorN,realPawnN(),g_ActLive,g_EntN,srcs,g_ActSrcN,locs,cs,g_NZ,g_DC,rots,roots,gNum,g_VerOK,g_VerTot,g_CarrierN,g_ProgStage,off_LOC,off_ROT];
                                   if(!strcmp(vd,"BEDZIE RYSOWAC")) g_Hud.textColor=UIColor.systemGreenColor;
                                   else if(!strcmp(vd,"PAMIEC")||!strcmp(vd,"OBIEKTY")||!strcmp(vd,"NAZWY")||!strcmp(vd,"SWIAT")||!strcmp(vd,"AKTORZY")) g_Hud.textColor=UIColor.systemRedColor;
                                   else g_Hud.textColor=UIColor.systemYellowColor;
@@ -2766,8 +2841,9 @@ jobs:
           CPPEOF
           set -euo pipefail
           wc -l EzMenu.mm
-          grep -q "buildCarriers" EzMenu.mm
-          grep -q "locDirect" EzMenu.mm
+          grep -q "recomputeRoots" EzMenu.mm
+          grep -q "resolveRootLoc" EzMenu.mm
+          grep -q "compShape" EzMenu.mm
       - name: build
         run: |
           set -euo pipefail
